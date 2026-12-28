@@ -777,11 +777,30 @@ describe("Palworld Boardcast PWCF fork codec, turn segmentation, and replay buil
     const t1Rest = turns[0]!.events.find((e) => e.kind === "card_rested" && e.cardId === "ETD01-001");
     expect(t1Rest?.note).toBe("attack_or_rest");
 
-    // Turn 2: P2 Chillet deploy has effectText, rest has attack_or_rest, and P1 Grizzbolt leaving gets ko_or_left.
+    // Turn 2: P2 Chillet deploy has effectText, rest has attack_or_rest + KO target arrow to P1 Grizzbolt, and P1 Grizzbolt leaving gets ko_or_left.
     const t2Deploy = turns[1]!.events.find((e) => e.kind === "pal_deployed" && e.cardId === "EBP01-009");
     expect(t2Deploy?.effectText).toBe("[On Deploy] Draw 1 card.");
+    const t2Rest = turns[1]!.events.find((e) => e.kind === "card_rested" && e.cardId === "EBP01-009");
+    expect(t2Rest?.note).toBe("attack_or_rest");
+    expect(t2Rest?.targets).toEqual([
+      {
+        side: "p1",
+        cardId: "ETD01-001",
+        cardName: "Grizzbolt – Rumbling Tank",
+        zone: "pal",
+        kind: "ko",
+        badge: "−800 · KO",
+      },
+    ]);
+    expect(t2Rest?.subEffects?.some((s) => s.includes("Grizzbolt"))).toBe(true);
     const t2Left = turns[1]!.events.find((e) => e.kind === "card_left_board" && e.cardId === "ETD01-001");
     expect(t2Left?.note).toBe("ko_or_left");
+
+    // Intra-turn steps & visual featuredCardIds are emitted on turns.
+    expect(turns[1]!.steps?.length).toBeGreaterThanOrEqual(2);
+    expect(turns[1]!.steps?.some((s) => s.targets?.some((t) => t.kind === "ko" && t.cardId === "ETD01-001"))).toBe(true);
+    expect(turns[0]!.featuredCardIds).toContain("ETD01-001");
+    expect(turns[1]!.featuredCardIds).toContain("EBP01-009");
 
     // Turn 3: Structure assignment is preserved on BoardcastSideBoard.
     expect(turns[2]!.p1.pals[0]?.assignedTo).toBe("EBP01-015");

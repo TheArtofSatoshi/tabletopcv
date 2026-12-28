@@ -600,6 +600,10 @@ def test_boardcast_fork_codec_and_turn_segmentation(tmp_path: Path):
     assert p2_fork is not None
     assert p2_fork["p"][0]["name"] == "Bob"
     assert p2_fork["a"] == 0
+    # Intra-turn steps and featured card thumbnail IDs are populated.
+    assert bc["turns"][0].get("steps")
+    assert "EBP01-011" in (bc["turns"][0].get("featuredCardIds") or [])
+    assert bc["turns"][1].get("steps")
 
 
 def test_build_bank_supports_custom_views_count(tmp_path: Path):

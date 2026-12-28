@@ -396,6 +396,8 @@ def build_boardcast_from_records(
                 "kind": meta["kind"],
                 "side": side,
                 "zone": zone,
+                "nx": nx,
+                "ny": ny,
                 "orientation": orient,
                 "power": meta.get("power"),
                 "durability": meta.get("durability"),
@@ -463,32 +465,34 @@ def build_boardcast_from_records(
                     if orient == "stand":
                         stood_by_side[side] += 1
                     if meta["kind"] != "soul":
-                        frame_events.append(
-                            {
-                                "tSec": round(t_sec, 2),
-                                "side": side,
-                                "kind": "card_rested" if orient == "rest" else "card_stood",
-                                "cardId": cid,
-                                "cardName": meta["name"],
-                                "summary": f"{side.upper()} {'rested' if orient == 'rest' else 'stood'} {meta['name']}",
-                            }
-                        )
+                        ev_doc: dict[str, Any] = {
+                            "tSec": round(t_sec, 2),
+                            "side": side,
+                            "kind": "card_rested" if orient == "rest" else "card_stood",
+                            "cardId": cid,
+                            "cardName": meta["name"],
+                            "summary": f"{side.upper()} {'rested' if orient == 'rest' else 'stood'} {meta['name']}",
+                        }
+                        if orient == "rest" and meta["kind"] == "pal":
+                            ev_doc["note"] = "attack_or_rest"
+                        frame_events.append(ev_doc)
             prev_tracks[tid] = card_entry
 
         for tid in list(prev_tracks):
             if tid not in live_ids:
                 prev = prev_tracks.pop(tid)
                 if prev["kind"] != "soul" and prev["zone"] == "base":
-                    frame_events.append(
-                        {
-                            "tSec": round(t_sec, 2),
-                            "side": prev["side"],
-                            "kind": "card_left_board",
-                            "cardId": prev["cardId"],
-                            "cardName": prev["name"],
-                            "summary": f"{prev['side'].upper()} {prev['name']} left Base",
-                        }
-                    )
+                    left_ev: dict[str, Any] = {
+                        "tSec": round(t_sec, 2),
+                        "side": prev["side"],
+                        "kind": "card_left_board",
+                        "cardId": prev["cardId"],
+                        "cardName": prev["name"],
+                        "summary": f"{prev['side'].upper()} {prev['name']} left Base",
+                    }
+                    if prev["kind"] == "pal":
+                        left_ev["note"] = "ko_or_left"
+                    frame_events.append(left_ev)
 
         for side in ("p1", "p2"):
             for cid, cnt in frame_counts[side].items():
@@ -519,20 +523,32 @@ def build_boardcast_from_records(
             grave_cards = [c for c in mine if c["zone"] == "graveyard"]
             total_power = sum(int(c["power"] or 0) for c in pals)
             standing_strike = sum(int(c["strike"] or 0) for c in pals if c["orientation"] == "stand")
+            # Proximity-based Pal -> Structure assignment matching examples/palworld-tracker/zones.ts.
+            pal_docs: list[dict[str, Any]] = []
+            for c in pals[:5]:
+                assigned_to: str | None = None
+                if structs:
+                    nearest = min(
+                        structs,
+                        key=lambda s: math.hypot(float(c["nx"]) - float(s["nx"]), float(c["ny"]) - float(s["ny"])),
+                    )
+                    if math.hypot(float(c["nx"]) - float(nearest["nx"]), float(c["ny"]) - float(nearest["ny"])) <= 0.14:
+                        assigned_to = nearest["cardId"]
+                pal_doc: dict[str, Any] = {
+                    "cardId": c["cardId"],
+                    "name": c["name"],
+                    "orientation": c["orientation"],
+                    "power": c["power"],
+                    "strike": c["strike"],
+                }
+                if assigned_to is not None:
+                    pal_doc["assignedTo"] = assigned_to
+                pal_docs.append(pal_doc)
             return {
                 "label": label,
                 "life": 10,
                 "deckRemaining": max(0, 50 - sum(v for k, v in max_copies[side].items() if "SOUL" not in k)),
-                "pals": [
-                    {
-                        "cardId": c["cardId"],
-                        "name": c["name"],
-                        "orientation": c["orientation"],
-                        "power": c["power"],
-                        "strike": c["strike"],
-                    }
-                    for c in pals[:5]
-                ],
+                "pals": pal_docs,
                 "structures": [
                     {
                         "cardId": c["cardId"],
@@ -593,12 +609,124 @@ def build_boardcast_from_records(
                     + 0.25 * (fs["p1"]["souls"]["total"] + fs["p2"]["souls"]["total"])
                 ),
             )
-            turn_events: list[dict[str, Any]] = []
+            raw_events_with_frame: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for fs in seg:
                 for ev in fs["events"]:
                     tagged = {**ev, "turnNumber": turn_num}
-                    turn_events.append(tagged)
-                    all_events.append(tagged)
+                    raw_events_with_frame.append((tagged, fs))
+
+            # Enrich events with subEffects, Structure assignment targets, and combat/KO target arrows.
+            turn_events: list[dict[str, Any]] = []
+            steps: list[dict[str, Any]] = []
+            seen_step_keys: set[str] = set()
+            has_non_soul_ev = any(ev["kind"] != "soul_economy_changed" for ev, _ in raw_events_with_frame)
+
+            for ev_idx, (ev, fs) in enumerate(raw_events_with_frame):
+                targets: list[dict[str, Any]] = []
+                sub_effects: list[str] = []
+                if ev.get("effectText"):
+                    for line in str(ev["effectText"]).splitlines():
+                        clean = line.strip()
+                        if clean:
+                            sub_effects.append(clean)
+
+                side = ev["side"]
+                cid = ev.get("cardId")
+                if ev["kind"] in ("pal_deployed", "card_rested") and cid:
+                    for pal in fs[side]["pals"]:
+                        if pal["cardId"] == cid and pal.get("assignedTo"):
+                            st_id = pal["assignedTo"]
+                            st_name = next((s["name"] for s in fs[side]["structures"] if s["cardId"] == st_id), st_id)
+                            targets.append(
+                                {
+                                    "side": side,
+                                    "cardId": st_id,
+                                    "cardName": st_name,
+                                    "zone": "structure",
+                                    "kind": "assign",
+                                    "badge": "Assigned",
+                                }
+                            )
+                            sub_effects.append(f"Assigned to {st_name}")
+                            break
+
+                if (ev.get("note") == "attack_or_rest" or ev["kind"] == "event_cast") and cid:
+                    opp = "p2" if side == "p1" else "p1"
+                    meta = _card_meta_dict(catalog, cid)
+                    dmg_tag = f"−{meta['power']} · KO" if meta.get("power") else "KO"
+                    seen_ko: set[str] = set()
+                    for later_ev, _ in raw_events_with_frame[ev_idx + 1 :]:
+                        if float(later_ev["tSec"]) - float(ev["tSec"]) > 12.0:
+                            break
+                        later_cid = later_ev.get("cardId")
+                        if (
+                            later_ev["side"] == opp
+                            and later_ev.get("note") == "ko_or_left"
+                            and later_cid
+                            and later_cid not in seen_ko
+                        ):
+                            seen_ko.add(later_cid)
+                            targets.append(
+                                {
+                                    "side": opp,
+                                    "cardId": later_cid,
+                                    "cardName": later_ev.get("cardName"),
+                                    "zone": "pal",
+                                    "kind": "ko",
+                                    "badge": dmg_tag,
+                                }
+                            )
+                            sub_effects.append(f"{later_ev.get('cardName') or later_cid} knocked out / left Base")
+
+                enriched = {
+                    **ev,
+                    **({"targets": targets} if targets else {}),
+                    **({"subEffects": sub_effects} if sub_effects else {}),
+                }
+                turn_events.append(enriched)
+                all_events.append(enriched)
+
+                if has_non_soul_ev and enriched["kind"] == "soul_economy_changed":
+                    continue
+                step_key = f"{fs['tSec']}:{enriched['kind']}:{cid or ''}"
+                if step_key not in seen_step_keys and len(steps) < 16:
+                    seen_step_keys.add(step_key)
+                    step_doc: dict[str, Any] = {
+                        "stepIndex": len(steps),
+                        "tSec": enriched["tSec"],
+                        "side": side,
+                        "headline": enriched["summary"],
+                        "eventIndex": ev_idx,
+                        "actingCardId": cid,
+                        "actingSide": side,
+                        "p1": fs["p1"],
+                        "p2": fs["p2"],
+                    }
+                    if targets:
+                        step_doc["targets"] = targets
+                    if sub_effects:
+                        step_doc["subEffects"] = sub_effects
+                    steps.append(step_doc)
+
+            featured_card_ids: list[str] = []
+
+            def _add_featured(card_id: str | None) -> None:
+                if not card_id or "SOUL" in card_id.upper():
+                    return
+                if len(featured_card_ids) >= 3 or card_id in featured_card_ids:
+                    return
+                featured_card_ids.append(card_id)
+
+            for ev in turn_events:
+                if ev["kind"] in ("pal_deployed", "structure_built", "event_cast") or ev.get("note") == "attack_or_rest":
+                    _add_featured(ev.get("cardId"))
+            other_side = "p2" if active == "p1" else "p1"
+            for pal in best[active]["pals"]:
+                _add_featured(pal["cardId"])
+            for st in best[active]["structures"]:
+                _add_featured(st["cardId"])
+            for pal in best[other_side]["pals"]:
+                _add_featured(pal["cardId"])
 
             t_start = seg[0]["tSec"]
             t_end = seg[-1]["tSec"]
@@ -611,23 +739,26 @@ def build_boardcast_from_records(
             fork_p1_code = encode_boardcast_fork_code(p1_payload)
             fork_p2_code = encode_boardcast_fork_code(p2_payload)
             base_play = f"{homepage.rstrip('/')}/play/local?fork="
-            turns.append(
-                {
-                    "turnNumber": turn_num,
-                    "activePlayer": active,
-                    "tStartSec": t_start,
-                    "tEndSec": t_end,
-                    "snapshotSec": best["tSec"],
-                    "timeOfDay": "day",
-                    "p1": best["p1"],
-                    "p2": best["p2"],
-                    "events": turn_events,
-                    "forkP1Code": fork_p1_code,
-                    "forkP2Code": fork_p2_code,
-                    "forkP1Url": f"{base_play}{fork_p1_code}",
-                    "forkP2Url": f"{base_play}{fork_p2_code}",
-                }
-            )
+            turn_doc: dict[str, Any] = {
+                "turnNumber": turn_num,
+                "activePlayer": active,
+                "tStartSec": t_start,
+                "tEndSec": t_end,
+                "snapshotSec": best["tSec"],
+                "timeOfDay": "day",
+                "p1": best["p1"],
+                "p2": best["p2"],
+                "events": turn_events,
+                "forkP1Code": fork_p1_code,
+                "forkP2Code": fork_p2_code,
+                "forkP1Url": f"{base_play}{fork_p1_code}",
+                "forkP2Url": f"{base_play}{fork_p2_code}",
+            }
+            if steps:
+                turn_doc["steps"] = steps
+            if featured_card_ids:
+                turn_doc["featuredCardIds"] = featured_card_ids
+            turns.append(turn_doc)
 
         for idx in range(1, len(frame_states)):
             fs = frame_states[idx]
@@ -729,7 +860,7 @@ def generate_boardcast_from_jsonl(
     )
     out_resolved = out_path.resolve()
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
-    out_resolved.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    out_resolved.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     return BoardcastBuildSummary(
         out_path=out_resolved,
         frames=len(records),

@@ -100,6 +100,17 @@ export interface BoardcastSideBoard {
 
 export type BoardcastEventNote = "attack_or_rest" | "ko_or_left";
 
+export type BoardcastTargetKind = "ko" | "damage" | "assign" | "effect";
+
+export interface BoardcastActionTarget {
+  readonly side: PalworldPlayerSide;
+  readonly cardId: string;
+  readonly cardName?: string | null;
+  readonly zone?: "pal" | "structure" | "gear";
+  readonly kind: BoardcastTargetKind;
+  readonly badge?: string;
+}
+
 export interface BoardcastEvent {
   readonly tSec: number;
   readonly side: PalworldPlayerSide;
@@ -111,6 +122,22 @@ export interface BoardcastEvent {
   readonly turnNumber?: number;
   readonly effectText?: string;
   readonly note?: BoardcastEventNote;
+  readonly targets?: readonly BoardcastActionTarget[];
+  readonly subEffects?: readonly string[];
+}
+
+export interface BoardcastStep {
+  readonly stepIndex: number;
+  readonly tSec: number;
+  readonly side: PalworldPlayerSide;
+  readonly headline: string;
+  readonly eventIndex: number;
+  readonly actingCardId?: string | null;
+  readonly actingSide?: PalworldPlayerSide;
+  readonly targets?: readonly BoardcastActionTarget[];
+  readonly subEffects?: readonly string[];
+  readonly p1: BoardcastSideBoard;
+  readonly p2: BoardcastSideBoard;
 }
 
 export interface BoardcastTurn {
@@ -123,6 +150,8 @@ export interface BoardcastTurn {
   readonly p1: BoardcastSideBoard;
   readonly p2: BoardcastSideBoard;
   readonly events: readonly BoardcastEvent[];
+  readonly steps?: readonly BoardcastStep[];
+  readonly featuredCardIds?: readonly string[];
   readonly forkP1Code: string;
   readonly forkP2Code: string;
   readonly forkP1Url: string;
@@ -823,14 +852,128 @@ export function segmentBoardcastTurns(
     }
 
     const turnEvents: BoardcastEvent[] = [];
+    const eventFrameIndices: number[] = [];
     for (let idx = startI; idx <= endI; idx += 1) {
       for (const ev of frameDeltas[idx] ?? []) {
         turnEvents.push({ ...ev, turnNumber: turnNum });
+        eventFrameIndices.push(idx);
       }
+    }
+
+    // Link intra-turn combat/KO targets & friendly Structure assignments onto events.
+    const enrichedEvents: BoardcastEvent[] = turnEvents.map((ev, evIdx) => {
+      const frameIdx = eventFrameIndices[evIdx]!;
+      const snap = snapshots[frameIdx]!;
+      const targets: BoardcastActionTarget[] = [];
+      const subEffects: string[] = [];
+
+      if (ev.effectText) {
+        for (const line of ev.effectText.split(/\r?\n/)) {
+          const clean = line.trim();
+          if (clean.length > 0) subEffects.push(clean);
+        }
+      }
+
+      // Friendly Pal -> Structure assignment arrow
+      if ((ev.kind === "pal_deployed" || ev.kind === "card_rested") && ev.cardId) {
+        const pal = snap[ev.side].pals.find(
+          (p) => (ev.trackId && p.trackId === ev.trackId) || p.cardId === ev.cardId,
+        );
+        if (pal?.assignedStructureTrackId) {
+          const st = snap[ev.side].structures.find((s) => s.trackId === pal.assignedStructureTrackId);
+          if (st) {
+            targets.push({
+              side: ev.side,
+              cardId: st.cardId,
+              cardName: st.name,
+              zone: "structure",
+              kind: "assign",
+              badge: "Assigned",
+            });
+            subEffects.push(`Assigned to ${st.name}`);
+          }
+        }
+      }
+
+      // Attack / Event -> opposing KO / left-board targets within combat window
+      if ((ev.note === "attack_or_rest" || ev.kind === "event_cast") && ev.cardId) {
+        const oppSide: PalworldPlayerSide = ev.side === "p1" ? "p2" : "p1";
+        const attackerMeta = options.catalogMeta?.get(ev.cardId) ?? findCardMetaInSnapshot(snap, ev.cardId);
+        const dmgTag = attackerMeta?.power ? `−${attackerMeta.power} · KO` : "KO";
+        const seenKo = new Set<string>();
+        for (let k = evIdx + 1; k < turnEvents.length; k += 1) {
+          const later = turnEvents[k]!;
+          if (later.tSec - ev.tSec > KO_ACTION_WINDOW_SEC) break;
+          if (later.side === oppSide && later.note === "ko_or_left" && later.cardId && !seenKo.has(later.cardId)) {
+            seenKo.add(later.cardId);
+            targets.push({
+              side: oppSide,
+              cardId: later.cardId,
+              cardName: later.cardName,
+              zone: "pal",
+              kind: "ko",
+              badge: dmgTag,
+            });
+            subEffects.push(`${later.cardName ?? later.cardId} knocked out / left Base`);
+          }
+        }
+      }
+
+      return {
+        ...ev,
+        ...(targets.length > 0 ? { targets } : {}),
+        ...(subEffects.length > 0 ? { subEffects } : {}),
+      };
+    });
+
+    // Build intra-turn board steps so users can step play-by-play inside a turn.
+    const steps: BoardcastStep[] = [];
+    const seenStepKeys = new Set<string>();
+    for (let evIdx = 0; evIdx < enrichedEvents.length; evIdx += 1) {
+      const ev = enrichedEvents[evIdx]!;
+      if (ev.kind === "soul_economy_changed" && enrichedEvents.some((e) => e.kind !== "soul_economy_changed")) {
+        continue;
+      }
+      const frameIdx = eventFrameIndices[evIdx]!;
+      const snap = snapshots[frameIdx]!;
+      const stepKey = `${frameIdx}:${ev.kind}:${ev.cardId ?? ""}`;
+      if (seenStepKeys.has(stepKey)) continue;
+      seenStepKeys.add(stepKey);
+      steps.push({
+        stepIndex: steps.length,
+        tSec: ev.tSec,
+        side: ev.side,
+        headline: ev.summary,
+        eventIndex: evIdx,
+        actingCardId: ev.cardId,
+        actingSide: ev.side,
+        ...(ev.targets ? { targets: ev.targets } : {}),
+        ...(ev.subEffects ? { subEffects: ev.subEffects } : {}),
+        p1: convertSideBoard(snap.p1, p1Label),
+        p2: convertSideBoard(snap.p2, p2Label),
+      });
     }
 
     const p1Board = convertSideBoard(bestSnap.p1, p1Label);
     const p2Board = convertSideBoard(bestSnap.p2, p2Label);
+
+    // Collect 1..3 featured non-Soul card IDs for visual card-thumbnail turn scrubber.
+    const featuredCardIds: string[] = [];
+    const addFeatured = (cid: string | null | undefined): void => {
+      if (!cid || cid.toUpperCase().includes("SOUL")) return;
+      if (featuredCardIds.length >= 3 || featuredCardIds.includes(cid)) return;
+      featuredCardIds.push(cid);
+    };
+    for (const ev of enrichedEvents) {
+      if (ev.kind === "pal_deployed" || ev.kind === "structure_built" || ev.kind === "event_cast" || ev.note === "attack_or_rest") {
+        addFeatured(ev.cardId);
+      }
+    }
+    const activeBoard = active === "p1" ? p1Board : p2Board;
+    for (const pal of activeBoard.pals) addFeatured(pal.cardId);
+    for (const st of activeBoard.structures) addFeatured(st.cardId);
+    for (const pal of (active === "p1" ? p2Board : p1Board).pals) addFeatured(pal.cardId);
+
     const tStartSec = roundTime(segSnaps[0]!.tSec);
     const tEndSec = roundTime(segSnaps[segSnaps.length - 1]!.tSec);
     const snapshotSec = roundTime(bestSnap.tSec);
@@ -856,7 +999,9 @@ export function segmentBoardcastTurns(
       timeOfDay: bestSnap.timeOfDay,
       p1: p1Board,
       p2: p2Board,
-      events: turnEvents,
+      events: enrichedEvents,
+      ...(steps.length > 0 ? { steps } : {}),
+      ...(featuredCardIds.length > 0 ? { featuredCardIds } : {}),
       ...forks,
     });
   };

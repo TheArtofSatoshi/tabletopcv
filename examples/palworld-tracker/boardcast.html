@@ -34,6 +34,10 @@
       </div>
 
       <div class="toolbar">
+        <div id="library-wrap" class="library-select-wrap" hidden>
+          <label for="library-select" class="visually-hidden">Switch replay match</label>
+          <select id="library-select" class="library-select" aria-label="Switch replay match"></select>
+        </div>
         <span id="status-badge" class="status-text status-idle">Ready</span>
         <div class="file-btn-wrap">
           <input id="boardcast-file" type="file" accept="application/json,.json" class="visually-hidden" />
@@ -84,7 +88,7 @@
               <polyline points="9 18 15 12 9 6"></polyline>
             </svg>
           </button>
-          <span class="kbd-group" aria-hidden="true">
+          <span class="kbd-group" aria-hidden="true" title="Arrow Left/Right: turn · Up/Down: play step">
             <kbd class="kbd">←</kbd>
             <kbd class="kbd">→</kbd>
           </span>
@@ -131,6 +135,33 @@
             </div>
           </div>
 
+          <!-- Active Play / Effect Callout (intra-turn play-by-play stepping) -->
+          <div id="play-callout" class="play-callout" aria-live="polite">
+            <div class="callout-head">
+              <div class="callout-title-row">
+                <span id="callout-step-badge" class="mono-meta">Turn overview</span>
+                <span id="callout-time" class="mono-meta">—</span>
+              </div>
+              <div class="callout-controls">
+                <button id="prev-step-btn" type="button" class="mini-btn" disabled aria-label="Previous play in turn">
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <polyline points="15 18 9 12 15 6"></polyline>
+                  </svg>
+                  <span>Play</span>
+                </button>
+                <button id="next-step-btn" type="button" class="mini-btn" disabled aria-label="Next play in turn">
+                  <span>Play</span>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <polyline points="9 18 15 12 9 6"></polyline>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div id="callout-body" class="callout-body">
+              <p class="empty-note">Step through plays inside a turn to see live board states, targeting arrows, and triggered effects.</p>
+            </div>
+          </div>
+
           <div class="fork-bar">
             <div class="fork-bar-head">
               <h3>Fork this turn and play vs bot</h3>
@@ -170,8 +201,10 @@
             <div id="top-side-board" class="side-board side-top"></div>
             <div id="board-divider" class="board-divider">
               <span id="divider-label" class="divider-label">Load a Boardcast replay to inspect the table state</span>
+              <span id="arrow-legend" class="arrow-legend" hidden></span>
             </div>
             <div id="bottom-side-board" class="side-board side-bottom"></div>
+            <svg id="board-arrow-layer" class="board-arrow-layer" aria-hidden="true"></svg>
           </div>
         </section>
       </div>

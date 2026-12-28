@@ -6,7 +6,7 @@
 //     --images ~/CascadeProjects/palworldcenter.com/public/images/cards \
 //     [--file match.mp4] [--boardcast boardcast.json] [--port 8766]
 
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import { basename, extname, join, resolve } from "node:path";
@@ -87,14 +87,16 @@ const { values } = parseArgs({
     release: { type: "string" },
     images: { type: "string" },
     file: { type: "string" },
-    boardcast: { type: "string" },
+    boardcast: { type: "string", multiple: true },
     port: { type: "string", default: "8766" },
   },
 });
 
-if (!values.release && !values.boardcast) {
+const boardcastInputs = (values.boardcast ?? []).map((f) => resolve(f)).filter((f) => existsSync(f));
+
+if (!values.release && boardcastInputs.length === 0) {
   console.error(
-    "Usage: node examples/palworld-tracker/serve.mjs [--release DIR] [--images DIR] [--file VIDEO] [--boardcast FILE.json] [--port 8766]",
+    "Usage: node examples/palworld-tracker/serve.mjs [--release DIR] [--images DIR] [--file VIDEO] [--boardcast FILE.json ...] [--port 8766]",
   );
   process.exit(2);
 }
@@ -102,8 +104,41 @@ if (!values.release && !values.boardcast) {
 const releaseDir = values.release ? resolve(values.release) : null;
 const imagesDir = values.images ? resolve(values.images) : null;
 const mediaFile = values.file ? resolve(values.file) : null;
-const boardcastFile = values.boardcast ? resolve(values.boardcast) : null;
+const boardcastFile = boardcastInputs[0] ?? null;
 const port = Number.parseInt(values.port, 10) || 8766;
+
+// Build in-memory multi-match replay library index from all `--boardcast` files.
+const boardcastLibrary = [];
+const boardcastBySlug = new Map();
+for (let idx = 0; idx < boardcastInputs.length; idx += 1) {
+  const fp = boardcastInputs[idx];
+  try {
+    const parsed = JSON.parse(readFileSync(fp, "utf-8"));
+    const rawSlug = typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : `match-${idx + 1}`;
+    const slug = rawSlug.replace(/[^A-Za-z0-9_-]/g, "-") || `match-${idx + 1}`;
+    boardcastBySlug.set(slug, fp);
+    const featured = [];
+    for (const t of Array.isArray(parsed.turns) ? parsed.turns : []) {
+      for (const cid of Array.isArray(t.featuredCardIds) ? t.featuredCardIds : []) {
+        if (!featured.includes(cid) && featured.length < 4) featured.push(cid);
+      }
+      if (featured.length >= 4) break;
+    }
+    boardcastLibrary.push({
+      id: slug,
+      title: parsed.title || basename(fp),
+      event: parsed.event || null,
+      players: parsed.players || { p1: "Player 1", p2: "Player 2" },
+      turns: Array.isArray(parsed.turns) ? parsed.turns.length : 0,
+      events: Array.isArray(parsed.events) ? parsed.events.length : 0,
+      youtubeId: parsed.source?.youtubeId || null,
+      featuredCardIds: featured,
+      dataUrl: `/boardcast-data/${encodeURIComponent(slug)}.json`,
+    });
+  } catch {
+    // Skip unreadable files cleanly.
+  }
+}
 
 const esbuildAlias = {
   "@tabletopcv/core": join(browserRoot, "src", "core-entry.ts"),
@@ -169,6 +204,27 @@ const server = http.createServer((req, res) => {
       "Cross-Origin-Resource-Policy": "cross-origin",
     });
     res.end(boardcastJs);
+    return;
+  }
+  if (p === "/boardcast-library.json") {
+    const body = JSON.stringify({ matches: boardcastLibrary });
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+    });
+    res.end(body);
+    return;
+  }
+  if (p.startsWith("/boardcast-data/") && p.endsWith(".json")) {
+    const slug = decodeURIComponent(p.slice("/boardcast-data/".length, -".json".length));
+    const targetFile = boardcastBySlug.get(slug);
+    if (targetFile) {
+      sendFile(req, res, targetFile, { coopCoep: false });
+    } else {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Boardcast match not found");
+    }
     return;
   }
   if (p === "/boardcast-data.json") {

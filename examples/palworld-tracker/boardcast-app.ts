@@ -1,17 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone Interactive Palworld Boardcast Replay Dashboard (`boardcast.html`).
-// Synchronizes YouTube IFrame / local `<video>` playback with automatic turn chips,
-// a Digital Mirror Board, effect-annotated play-by-play, Card Inspector Spotlight,
+// Synchronizes YouTube IFrame / local `<video>` playback with card-thumbnail turn chips,
+// intra-turn play-by-play stepping, SVG targeting/combat/assignment arrows, KO overlays,
+// live pre-fork Life adjusters, multi-match library switching, Card Inspector Spotlight,
 // inferred decklists, and per-turn `PWCF.` Fork-Turn-to-Play links.
 // Uses pure `document.createElement` + `document.createElementNS` + `textContent` (zero `innerHTML`).
 
-import type {
-  BoardcastEvent,
-  BoardcastSideBoard,
-  BoardcastTurn,
-  PalworldBoardcastV1,
+import {
+  buildTurnForkCodes,
+  type BoardcastActionTarget,
+  type BoardcastEvent,
+  type BoardcastSideBoard,
+  type BoardcastStep,
+  type BoardcastTurn,
+  type PalworldBoardcastV1,
 } from "./boardcast.js";
 import type { PalworldCatalogCardMeta, PalworldPlayerSide } from "./zones.js";
+
+interface LibraryEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly event?: string | null;
+  readonly turns?: number;
+  readonly dataUrl: string;
+}
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -21,6 +33,8 @@ function byId<T extends HTMLElement>(id: string): T {
 
 const matchTitleEl = byId<HTMLElement>("match-title");
 const matchEventEl = byId<HTMLElement>("match-event");
+const libraryWrapEl = byId<HTMLElement>("library-wrap");
+const librarySelectEl = byId<HTMLSelectElement>("library-select");
 const statusBadge = byId<HTMLElement>("status-badge");
 const boardcastFileInput = byId<HTMLInputElement>("boardcast-file");
 const flipBtn = byId<HTMLButtonElement>("flip-btn");
@@ -38,15 +52,24 @@ const videoPlaceholder = byId<HTMLElement>("video-placeholder");
 const videoPlaceholderTitle = byId<HTMLElement>("video-placeholder-title");
 const videoPlaceholderSub = byId<HTMLElement>("video-placeholder-sub");
 const localVideoInput = byId<HTMLInputElement>("local-video-input");
+const playCalloutEl = byId<HTMLElement>("play-callout");
+const calloutStepBadgeEl = byId<HTMLElement>("callout-step-badge");
+const calloutTimeEl = byId<HTMLElement>("callout-time");
+const prevStepBtn = byId<HTMLButtonElement>("prev-step-btn");
+const nextStepBtn = byId<HTMLButtonElement>("next-step-btn");
+const calloutBodyEl = byId<HTMLElement>("callout-body");
 const forkTurnMetaEl = byId<HTMLElement>("fork-turn-meta");
 const forkP1Link = byId<HTMLAnchorElement>("fork-p1-link");
 const forkP2Link = byId<HTMLAnchorElement>("fork-p2-link");
 const copyForkBtn = byId<HTMLButtonElement>("copy-fork-btn");
 const boardTurnPill = byId<HTMLElement>("board-turn-pill");
 const boardTimePill = byId<HTMLElement>("board-time-pill");
+const mirrorBoardEl = byId<HTMLElement>("mirror-board");
 const topSideBoardEl = byId<HTMLElement>("top-side-board");
 const bottomSideBoardEl = byId<HTMLElement>("bottom-side-board");
 const dividerLabelEl = byId<HTMLElement>("divider-label");
+const arrowLegendEl = byId<HTMLElement>("arrow-legend");
+const boardArrowLayer = document.getElementById("board-arrow-layer") as SVGSVGElement | null;
 const eventsScopeTurnBtn = byId<HTMLButtonElement>("events-scope-turn");
 const eventsScopeAllBtn = byId<HTMLButtonElement>("events-scope-all");
 const eventCountEl = byId<HTMLElement>("event-count");
@@ -70,13 +93,19 @@ const initialVideoOverride = params.get("video");
 const initialTurnParam = Number.parseInt(params.get("turn") ?? "", 10);
 
 let currentBoardcast: PalworldBoardcastV1 | null = null;
+let libraryMatches: LibraryEntry[] = [];
 let activeTurnIndex = 0;
+let activeStepIndex = -1; // -1 = turn overview; 0..steps.length-1 = specific intra-turn play
 let perspectiveFlipped = false; // false => P1 bottom / P2 top; true => P2 bottom / P1 top
 let autoFollow = true;
 let eventScope: "turn" | "all" = "turn";
 let activeDeckSide: PalworldPlayerSide = "p1";
 let selectedCardId: string | null = null;
 let pinnedCardId: string | null = null;
+
+// Live pre-fork Life overrides keyed by turnNumber -> { p1, p2 }
+const lifeOverrides = new Map<number, { p1: number; p2: number }>();
+let currentForkCodes: { forkP1Code: string; forkP2Code: string; forkP1Url: string; forkP2Url: string } | null = null;
 
 // Stream sync state
 let activeStreamMode: "none" | "youtube" | "video" = "none";
@@ -123,7 +152,7 @@ function createSvgIcon(kind: "sun" | "moon" | "external"): SVGSVGElement {
   return svg;
 }
 
-function clearEl(el: HTMLElement): void {
+function clearEl(el: Element): void {
   while (el.firstChild) el.removeChild(el.firstChild);
 }
 
@@ -246,6 +275,59 @@ function findTurnIndexForTime(turns: readonly BoardcastTurn[], tSec: number): nu
     }
   }
   return 0;
+}
+
+/** Synthesize steps if an older `boardcast.json` lacks explicit `turn.steps`. */
+function getTurnSteps(turn: BoardcastTurn): readonly BoardcastStep[] {
+  if (turn.steps && turn.steps.length > 0) return turn.steps;
+  const fallback: BoardcastStep[] = [];
+  for (let idx = 0; idx < turn.events.length; idx += 1) {
+    const ev = turn.events[idx]!;
+    if (ev.kind === "soul_economy_changed" && turn.events.some((e) => e.kind !== "soul_economy_changed")) {
+      continue;
+    }
+    fallback.push({
+      stepIndex: fallback.length,
+      tSec: ev.tSec,
+      side: ev.side,
+      headline: ev.summary,
+      eventIndex: idx,
+      actingCardId: ev.cardId,
+      actingSide: ev.side,
+      ...(ev.targets ? { targets: ev.targets } : {}),
+      ...(ev.subEffects ? { subEffects: ev.subEffects } : ev.effectText ? { subEffects: [ev.effectText] } : {}),
+      p1: turn.p1,
+      p2: turn.p2,
+    });
+  }
+  return fallback;
+}
+
+function getDefaultStepIndexForTurn(turn: BoardcastTurn): number {
+  const steps = getTurnSteps(turn);
+  if (steps.length === 0) return -1;
+  // Prefer the first step that has a KO/assign arrow so interesting combat turns light up right away.
+  const combatIdx = steps.findIndex((s) => s.targets && s.targets.some((t) => t.kind === "ko"));
+  if (combatIdx >= 0) return combatIdx;
+  const targetIdx = steps.findIndex((s) => s.targets && s.targets.length > 0);
+  if (targetIdx >= 0) return targetIdx;
+  return 0;
+}
+
+function getTurnFeaturedCards(turn: BoardcastTurn): readonly string[] {
+  if (turn.featuredCardIds && turn.featuredCardIds.length > 0) return turn.featuredCardIds;
+  const out: string[] = [];
+  const add = (cid: string | null | undefined) => {
+    if (!cid || cid.toUpperCase().includes("SOUL") || out.includes(cid) || out.length >= 3) return;
+    out.push(cid);
+  };
+  for (const ev of turn.events) {
+    if (ev.kind === "pal_deployed" || ev.kind === "structure_built" || ev.kind === "event_cast") add(ev.cardId);
+  }
+  const activeBoard = turn[turn.activePlayer];
+  for (const p of activeBoard.pals) add(p.cardId);
+  for (const s of activeBoard.structures) add(s.cardId);
+  return out;
 }
 
 function updateStreamClockDisplay(tSec: number): void {
@@ -375,6 +457,23 @@ function handlePlaybackTimeSample(tSec: number): void {
   const matchedIdx = findTurnIndexForTime(currentBoardcast.turns, tSec);
   if (matchedIdx !== activeTurnIndex) {
     selectTurn(matchedIdx, { seekVideo: false, scrollChip: true, announceTurn: false });
+    return;
+  }
+  const turn = currentBoardcast.turns[activeTurnIndex];
+  if (!turn) return;
+  const steps = getTurnSteps(turn);
+  if (steps.length > 0) {
+    let matchedStep = 0;
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      if (tSec >= steps[i]!.tSec - 0.25) {
+        matchedStep = i;
+        break;
+      }
+    }
+    if (matchedStep !== activeStepIndex) {
+      activeStepIndex = matchedStep;
+      renderActiveTurn();
+    }
   }
 }
 
@@ -537,17 +636,216 @@ function updateSelectedCardHighlights(): void {
   }
 }
 
+// --- SVG Targeting / Combat / Assignment Arrow Overlay ---
+
+function drawBoardArrows(step: BoardcastStep | null): void {
+  if (!boardArrowLayer) return;
+  clearEl(boardArrowLayer);
+  arrowLegendEl.hidden = true;
+
+  if (!step || !step.actingCardId || !step.targets || step.targets.length === 0) {
+    return;
+  }
+
+  const boardRect = mirrorBoardEl.getBoundingClientRect();
+  if (boardRect.width <= 0 || boardRect.height <= 0) return;
+
+  boardArrowLayer.setAttribute("viewBox", `0 0 ${boardRect.width} ${boardRect.height}`);
+  boardArrowLayer.setAttribute("width", String(boardRect.width));
+  boardArrowLayer.setAttribute("height", String(boardRect.height));
+
+  const defs = document.createElementNS(SVG_NS, "defs");
+  const addMarker = (id: string, color: string): void => {
+    const marker = document.createElementNS(SVG_NS, "marker");
+    marker.setAttribute("id", id);
+    marker.setAttribute("viewBox", "0 0 10 10");
+    marker.setAttribute("refX", "7");
+    marker.setAttribute("refY", "5");
+    marker.setAttribute("markerWidth", "6");
+    marker.setAttribute("markerHeight", "6");
+    marker.setAttribute("orient", "auto-start-reverse");
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "M 1 1.5 L 8.5 5 L 1 8.5 z");
+    path.setAttribute("fill", color);
+    marker.appendChild(path);
+    defs.appendChild(marker);
+  };
+  addMarker("arrow-ko", "#e2b857");
+  addMarker("arrow-assign", "#60a5fa");
+  boardArrowLayer.appendChild(defs);
+
+  const actingSide = step.actingSide ?? step.side;
+  const srcEl = mirrorBoardEl.querySelector<HTMLElement>(
+    `.board-card[data-side="${actingSide}"][data-card-id="${CSS.escape(step.actingCardId)}"]`,
+  );
+  if (!srcEl) return;
+
+  const srcRect = srcEl.getBoundingClientRect();
+  const sx = srcRect.left + srcRect.width * 0.5 - boardRect.left;
+  const sy = srcRect.top + srcRect.height * 0.5 - boardRect.top;
+
+  let drawn = 0;
+  let hasKo = false;
+  let hasAssign = false;
+
+  for (let i = 0; i < step.targets.length; i += 1) {
+    const target = step.targets[i]!;
+    const selector = target.zone
+      ? `.board-card[data-side="${target.side}"][data-zone="${target.zone}"][data-card-id="${CSS.escape(target.cardId)}"]`
+      : `.board-card[data-side="${target.side}"][data-card-id="${CSS.escape(target.cardId)}"]`;
+    const dstEl =
+      mirrorBoardEl.querySelector<HTMLElement>(selector) ??
+      mirrorBoardEl.querySelector<HTMLElement>(
+        `.board-card[data-side="${target.side}"][data-card-id="${CSS.escape(target.cardId)}"]`,
+      );
+    if (!dstEl) continue;
+
+    const dstRect = dstEl.getBoundingClientRect();
+    const dx = dstRect.left + dstRect.width * 0.5 - boardRect.left;
+    const dy = dstRect.top + dstRect.height * 0.5 - boardRect.top;
+
+    // Slight smooth perpendicular bow so arrows read clearly over the board.
+    const mx = (sx + dx) * 0.5;
+    const my = (sy + dy) * 0.5;
+    const vx = dx - sx;
+    const vy = dy - sy;
+    const len = Math.max(1, Math.hypot(vx, vy));
+    const bow = Math.min(44, Math.max(18, len * 0.16)) * (i % 2 === 0 ? 1 : -1);
+    const cx = mx - (vy / len) * bow;
+    const cy = my + (vx / len) * bow;
+
+    const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${dx.toFixed(1)} ${dy.toFixed(1)}`;
+    const isAssign = target.kind === "assign";
+    const stroke = isAssign ? "#60a5fa" : "#e2b857";
+    if (isAssign) hasAssign = true;
+    else hasKo = true;
+
+    // Dark backing halo for crisp contrast over colorful card art
+    const halo = document.createElementNS(SVG_NS, "path");
+    halo.setAttribute("d", d);
+    halo.setAttribute("fill", "none");
+    halo.setAttribute("stroke", "rgba(12, 13, 15, 0.78)");
+    halo.setAttribute("stroke-width", "5");
+    halo.setAttribute("stroke-linecap", "round");
+    boardArrowLayer.appendChild(halo);
+
+    const arrow = document.createElementNS(SVG_NS, "path");
+    arrow.setAttribute("d", d);
+    arrow.setAttribute("fill", "none");
+    arrow.setAttribute("stroke", stroke);
+    arrow.setAttribute("stroke-width", "2.25");
+    arrow.setAttribute("stroke-linecap", "round");
+    if (isAssign) arrow.setAttribute("stroke-dasharray", "5 4");
+    arrow.setAttribute("marker-end", isAssign ? "url(#arrow-assign)" : "url(#arrow-ko)");
+    boardArrowLayer.appendChild(arrow);
+
+    const srcDot = document.createElementNS(SVG_NS, "circle");
+    srcDot.setAttribute("cx", sx.toFixed(1));
+    srcDot.setAttribute("cy", sy.toFixed(1));
+    srcDot.setAttribute("r", "4");
+    srcDot.setAttribute("fill", stroke);
+    srcDot.setAttribute("stroke", "#0c0d0f");
+    srcDot.setAttribute("stroke-width", "1.5");
+    boardArrowLayer.appendChild(srcDot);
+
+    drawn += 1;
+  }
+
+  if (drawn > 0) {
+    arrowLegendEl.hidden = false;
+    arrowLegendEl.textContent = hasKo
+      ? `${drawn} target${drawn === 1 ? "" : "s"} · Combat / KO`
+      : hasAssign
+        ? "Structure assignment"
+        : `${drawn} target${drawn === 1 ? "" : "s"}`;
+  }
+}
+
+// --- Active Play / Effect Callout Rendering ---
+
+function renderPlayCallout(turn: BoardcastTurn, steps: readonly BoardcastStep[], step: BoardcastStep | null): void {
+  const hasSteps = steps.length > 0;
+  prevStepBtn.disabled = !hasSteps || activeStepIndex <= 0;
+  nextStepBtn.disabled = !hasSteps || activeStepIndex >= steps.length - 1;
+
+  const hasKo = Boolean(step?.targets?.some((t) => t.kind === "ko"));
+  playCalloutEl.className = `play-callout${step ? ` is-side-${step.side}` : ""}${hasKo ? " has-ko" : ""}`;
+
+  clearEl(calloutBodyEl);
+  if (!step) {
+    calloutStepBadgeEl.textContent = hasSteps ? `Turn ${turn.turnNumber} overview` : `Turn ${turn.turnNumber}`;
+    calloutTimeEl.textContent = formatTime(turn.tStartSec);
+    const p = document.createElement("p");
+    p.className = "empty-note";
+    p.textContent = `Showing Turn ${turn.turnNumber} board state. Select a play from the log or use Play controls to step action-by-action.`;
+    calloutBodyEl.appendChild(p);
+    return;
+  }
+
+  calloutStepBadgeEl.textContent = `Play ${activeStepIndex + 1} of ${steps.length}`;
+  calloutTimeEl.textContent = formatTime(step.tSec);
+
+  const headRow = document.createElement("div");
+  headRow.className = "callout-headline-row";
+
+  if (step.actingCardId) {
+    const meta = resolveCardMeta(step.actingCardId);
+    const avatar = createCardArtElement(meta, "callout-avatar");
+    headRow.appendChild(avatar);
+  }
+
+  const headline = document.createElement("div");
+  headline.className = "callout-headline";
+  headline.textContent = step.headline;
+  headRow.appendChild(headline);
+  calloutBodyEl.appendChild(headRow);
+
+  const bullets = step.subEffects ?? [];
+  if (bullets.length > 0) {
+    const ul = document.createElement("ul");
+    ul.className = "callout-bullets";
+    for (const line of bullets.slice(0, 4)) {
+      const li = document.createElement("li");
+      li.className = `callout-bullet${/knocked out|left Base/i.test(line) ? " is-ko" : ""}`;
+      li.textContent = line;
+      ul.appendChild(li);
+    }
+    calloutBodyEl.appendChild(ul);
+  }
+}
+
 // --- Digital Mirror Board Rendering ---
+
+function getEffectiveLife(turn: BoardcastTurn, side: PalworldPlayerSide, board: BoardcastSideBoard): number {
+  const ov = lifeOverrides.get(turn.turnNumber);
+  if (ov) return ov[side];
+  return board.life;
+}
+
+function adjustTurnLife(turn: BoardcastTurn, side: PalworldPlayerSide, delta: number): void {
+  const curr = lifeOverrides.get(turn.turnNumber) ?? { p1: turn.p1.life, p2: turn.p2.life };
+  const nextVal = Math.max(1, Math.min(10, curr[side] + delta));
+  lifeOverrides.set(turn.turnNumber, { ...curr, [side]: nextVal });
+  renderActiveTurn();
+}
 
 function renderSideBoard(
   container: HTMLElement,
+  turn: BoardcastTurn,
   sideKey: PalworldPlayerSide,
   board: BoardcastSideBoard,
   isActiveTurn: boolean,
   roleLabel: string,
+  activeStep: BoardcastStep | null,
 ): void {
   clearEl(container);
   container.className = `side-board is-${sideKey}${isActiveTurn ? " is-active-turn" : ""}`;
+
+  const actingSide = activeStep?.actingSide ?? activeStep?.side;
+  const actingCardId = actingSide === sideKey ? activeStep?.actingCardId ?? null : null;
+  const sideTargets: readonly BoardcastActionTarget[] = (activeStep?.targets ?? []).filter((t) => t.side === sideKey);
+  const targetByCardId = new Map<string, BoardcastActionTarget>();
+  for (const tg of sideTargets) targetByCardId.set(tg.cardId, tg);
 
   // Side header bar
   const header = document.createElement("div");
@@ -581,6 +879,30 @@ function renderSideBoard(
 
   const stats = document.createElement("div");
   stats.className = "side-stats";
+
+  // Interactive pre-fork Life stepper so viewers can dial in exact mid-game Life before Forking
+  const lifeWrap = document.createElement("span");
+  lifeWrap.className = "life-stepper";
+  lifeWrap.appendChild(document.createTextNode("Life "));
+  const decBtn = document.createElement("button");
+  decBtn.type = "button";
+  decBtn.className = "life-btn";
+  decBtn.textContent = "−";
+  decBtn.setAttribute("aria-label", `Decrease ${sideKey.toUpperCase()} Life before forking`);
+  decBtn.addEventListener("click", () => adjustTurnLife(turn, sideKey, -1));
+  const lifeVal = document.createElement("strong");
+  lifeVal.textContent = String(getEffectiveLife(turn, sideKey, board));
+  const incBtn = document.createElement("button");
+  incBtn.type = "button";
+  incBtn.className = "life-btn";
+  incBtn.textContent = "+";
+  incBtn.setAttribute("aria-label", `Increase ${sideKey.toUpperCase()} Life before forking`);
+  incBtn.addEventListener("click", () => adjustTurnLife(turn, sideKey, 1));
+  lifeWrap.appendChild(decBtn);
+  lifeWrap.appendChild(lifeVal);
+  lifeWrap.appendChild(incBtn);
+  stats.appendChild(lifeWrap);
+
   const addStat = (label: string, val: string): void => {
     const span = document.createElement("span");
     span.appendChild(document.createTextNode(`${label} `));
@@ -589,12 +911,15 @@ function renderSideBoard(
     span.appendChild(strong);
     stats.appendChild(span);
   };
-  addStat("Life", String(board.life));
   addStat("Power", String(board.totalPower));
   addStat("Strike", String(board.standingStrike));
   addStat("Deck", String(board.deckRemaining));
   header.appendChild(stats);
   container.appendChild(header);
+
+  // Collect KO ghost targets that already left `board.pals` on this step so arrows still land on them!
+  const presentPalIds = new Set(board.pals.map((p) => p.cardId));
+  const koGhosts = sideTargets.filter((t) => t.kind === "ko" && !presentPalIds.has(t.cardId));
 
   // Base Pals (5 aligned slots)
   const palsHead = document.createElement("div");
@@ -608,9 +933,18 @@ function renderSideBoard(
   const palsGrid = document.createElement("div");
   palsGrid.className = "pals-grid";
 
+  const combinedSlots: Array<{ kind: "live"; pal: BoardcastSideBoard["pals"][number] } | { kind: "ko"; target: BoardcastActionTarget }> = [
+    ...board.pals.slice(0, 5).map((pal) => ({ kind: "live" as const, pal })),
+  ];
+  for (const ghost of koGhosts) {
+    if (combinedSlots.length < 5) {
+      combinedSlots.push({ kind: "ko", target: ghost });
+    }
+  }
+
   for (let slot = 0; slot < 5; slot += 1) {
-    const pal = board.pals[slot];
-    if (!pal) {
+    const entry = combinedSlots[slot];
+    if (!entry) {
       const emptySlot = document.createElement("div");
       emptySlot.className = "pal-slot-empty";
       emptySlot.textContent = String(slot + 1);
@@ -619,13 +953,66 @@ function renderSideBoard(
       continue;
     }
 
+    if (entry.kind === "ko") {
+      const tg = entry.target;
+      const meta = resolveCardMeta(tg.cardId, tg.cardName);
+      const cardBtn = document.createElement("button");
+      cardBtn.type = "button";
+      cardBtn.className = `board-card pal-card is-ko-ghost is-target-card${pinnedCardId === tg.cardId ? " is-selected" : ""}`;
+      cardBtn.dataset.cardId = tg.cardId;
+      cardBtn.dataset.side = sideKey;
+      cardBtn.dataset.zone = "pal";
+      cardBtn.setAttribute("aria-label", `${meta.name}, Knocked out`);
+
+      const frame = document.createElement("div");
+      frame.className = "card-art-frame";
+      const fallback = document.createElement("span");
+      fallback.className = "card-art-fallback";
+      fallback.textContent = meta.name;
+      fallback.hidden = true;
+      frame.appendChild(createCardArtElement(meta, "card-art-img", () => { fallback.hidden = false; }));
+      frame.appendChild(fallback);
+
+      const badge = document.createElement("span");
+      badge.className = "combat-badge is-ko";
+      badge.textContent = tg.badge || "KO";
+      frame.appendChild(badge);
+      cardBtn.appendChild(frame);
+
+      const metaBar = document.createElement("div");
+      metaBar.className = "card-meta-bar";
+      const nameTxt = document.createElement("span");
+      nameTxt.className = "card-name";
+      nameTxt.textContent = meta.name;
+      metaBar.appendChild(nameTxt);
+      const statLine = document.createElement("div");
+      statLine.className = "card-stats-line";
+      statLine.textContent = "Knocked out";
+      metaBar.appendChild(statLine);
+      cardBtn.appendChild(metaBar);
+
+      cardBtn.addEventListener("mouseenter", () => previewCard(tg.cardId, meta.name));
+      cardBtn.addEventListener("focus", () => previewCard(tg.cardId, meta.name));
+      cardBtn.addEventListener("click", () => inspectCard(tg.cardId, meta.name));
+      palsGrid.appendChild(cardBtn);
+      continue;
+    }
+
+    const pal = entry.pal;
     const meta = resolveCardMeta(pal.cardId, pal.name);
+    const targetHit = targetByCardId.get(pal.cardId);
+    const isActing = actingCardId === pal.cardId;
+
     const cardBtn = document.createElement("button");
     cardBtn.type = "button";
-    cardBtn.className = `board-card pal-card${pal.orientation === "rest" ? " is-rested" : ""}${
-      pinnedCardId === pal.cardId ? " is-selected" : ""
-    }`;
+    cardBtn.className =
+      `board-card pal-card${pal.orientation === "rest" ? " is-rested" : ""}` +
+      `${isActing ? " is-acting-card" : ""}` +
+      `${targetHit ? (targetHit.kind === "assign" ? " is-target-assign" : " is-target-card") : ""}` +
+      `${pinnedCardId === pal.cardId ? " is-selected" : ""}`;
     cardBtn.dataset.cardId = pal.cardId;
+    cardBtn.dataset.side = sideKey;
+    cardBtn.dataset.zone = "pal";
     cardBtn.setAttribute(
       "aria-label",
       `${pal.name}, ${pal.orientation === "rest" ? "Rested" : "Standing"}${
@@ -651,6 +1038,19 @@ function renderSideBoard(
       restTag.textContent = "Rest";
       frame.appendChild(restTag);
     }
+
+    if (targetHit) {
+      const badge = document.createElement("span");
+      badge.className = `combat-badge ${targetHit.kind === "ko" ? "is-ko" : "is-assign"}`;
+      badge.textContent = targetHit.badge || (targetHit.kind === "ko" ? "KO" : "Target");
+      frame.appendChild(badge);
+    } else if (isActing && activeStep?.targets && activeStep.targets.length > 0) {
+      const badge = document.createElement("span");
+      badge.className = "combat-badge is-acting";
+      badge.textContent = activeStep.targets.some((t) => t.kind === "ko") ? "Attack" : "Action";
+      frame.appendChild(badge);
+    }
+
     cardBtn.appendChild(frame);
 
     const metaBar = document.createElement("div");
@@ -705,12 +1105,18 @@ function renderSideBoard(
       structList.className = "struct-list";
       for (const st of board.structures) {
         const meta = resolveCardMeta(st.cardId, st.name);
+        const targetHit = targetByCardId.get(st.cardId);
+        const isActing = actingCardId === st.cardId;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = `board-card struct-card${st.orientation === "rest" ? " is-rested" : ""}${
-          pinnedCardId === st.cardId ? " is-selected" : ""
-        }`;
+        btn.className =
+          `board-card struct-card${st.orientation === "rest" ? " is-rested" : ""}` +
+          `${isActing ? " is-acting-card" : ""}` +
+          `${targetHit ? " is-target-assign" : ""}` +
+          `${pinnedCardId === st.cardId ? " is-selected" : ""}`;
         btn.dataset.cardId = st.cardId;
+        btn.dataset.side = sideKey;
+        btn.dataset.zone = "structure";
 
         const frame = document.createElement("div");
         frame.className = "card-art-frame";
@@ -738,13 +1144,21 @@ function renderSideBoard(
         nm.textContent = st.name;
         metaBar.appendChild(nm);
 
-        if (st.durability !== null) {
+        if (st.durability !== null || targetHit) {
           const statLine = document.createElement("div");
           statLine.className = "card-stats-line";
-          const dur = document.createElement("span");
-          dur.className = "stat-dur";
-          dur.textContent = `Dur ${st.durability}`;
-          statLine.appendChild(dur);
+          if (st.durability !== null) {
+            const dur = document.createElement("span");
+            dur.className = "stat-dur";
+            dur.textContent = `Dur ${st.durability}`;
+            statLine.appendChild(dur);
+          }
+          if (targetHit) {
+            const tgLbl = document.createElement("span");
+            tgLbl.className = "stat-assign";
+            tgLbl.textContent = targetHit.badge || "Assigned";
+            statLine.appendChild(tgLbl);
+          }
           metaBar.appendChild(statLine);
         }
         btn.appendChild(metaBar);
@@ -767,6 +1181,8 @@ function renderSideBoard(
           pinnedCardId === gear.cardId ? " is-selected" : ""
         }`;
         btn.dataset.cardId = gear.cardId;
+        btn.dataset.side = sideKey;
+        btn.dataset.zone = "gear";
         const nm = document.createElement("span");
         nm.className = "card-name";
         nm.textContent = `${gear.name}${gear.orientation === "rest" ? " · Rested" : ""}`;
@@ -845,7 +1261,7 @@ function renderSideBoard(
   container.appendChild(economy);
 }
 
-// --- Turn Scrubber, Fork Bar, Event Log, and Decklists ---
+// --- Turn Scrubber (with visual card-art thumbnails), Fork Bar, Event Log, and Decklists ---
 
 function renderTurnStrip(): void {
   clearEl(turnStripEl);
@@ -867,8 +1283,12 @@ function renderTurnStrip(): void {
     btn.type = "button";
     const isActive = idx === activeTurnIndex;
     const activeName = currentBoardcast.players[turn.activePlayer] || turn.activePlayer.toUpperCase();
+    const featuredIds = getTurnFeaturedCards(turn);
+    const featuredNames = featuredIds.map((id) => resolveCardMeta(id).name).join(", ");
     btn.className = `turn-chip side-${turn.activePlayer}${isActive ? " is-active" : ""}`;
-    btn.title = `Turn ${turn.turnNumber} · ${activeName} · ${formatTime(turn.tStartSec)} (${turn.events.length} events)`;
+    btn.title =
+      `Turn ${turn.turnNumber} · ${activeName} · ${formatTime(turn.tStartSec)} (${turn.events.length} events)` +
+      (featuredNames ? ` · ${featuredNames}` : "");
     if (isActive) {
       btn.setAttribute("aria-current", "step");
     }
@@ -888,6 +1308,19 @@ function renderTurnStrip(): void {
     time.textContent = formatTime(turn.tStartSec);
     btn.appendChild(time);
 
+    if (featuredIds.length > 0) {
+      const thumbs = document.createElement("span");
+      thumbs.className = "turn-thumbs";
+      thumbs.setAttribute("aria-hidden", "true");
+      for (const cid of featuredIds.slice(0, 3)) {
+        const meta = resolveCardMeta(cid);
+        const img = createCardArtElement(meta, "turn-thumb");
+        img.alt = "";
+        thumbs.appendChild(img);
+      }
+      btn.appendChild(thumbs);
+    }
+
     btn.addEventListener("click", () => {
       selectTurn(idx, { seekVideo: true, scrollChip: true, announceTurn: true });
     });
@@ -906,8 +1339,41 @@ function renderTimePill(timeOfDay: "day" | "night"): void {
   boardTimePill.appendChild(txt);
 }
 
+function computeActiveForkCodes(turn: BoardcastTurn, p1Board: BoardcastSideBoard, p2Board: BoardcastSideBoard) {
+  if (!currentBoardcast) return null;
+  const p1Life = getEffectiveLife(turn, "p1", p1Board);
+  const p2Life = getEffectiveLife(turn, "p2", p2Board);
+  const hasOverride = lifeOverrides.has(turn.turnNumber) || activeStepIndex >= 0;
+  if (!hasOverride) {
+    return {
+      forkP1Code: turn.forkP1Code,
+      forkP2Code: turn.forkP2Code,
+      forkP1Url: turn.forkP1Url,
+      forkP2Url: turn.forkP2Url,
+    };
+  }
+  const srcTag = `${currentBoardcast.source.youtubeId ?? currentBoardcast.id}@${Math.floor(
+    turn.snapshotSec ?? turn.tStartSec,
+  )}`;
+  return buildTurnForkCodes(
+    {
+      turnNumber: turn.turnNumber,
+      activePlayer: turn.activePlayer,
+      timeOfDay: turn.timeOfDay,
+      p1: { ...p1Board, life: p1Life },
+      p2: { ...p2Board, life: p2Life },
+    },
+    currentBoardcast.players.p1 || p1Board.label,
+    currentBoardcast.players.p2 || p2Board.label,
+    currentBoardcast.inferredDecks.p1,
+    currentBoardcast.inferredDecks.p2,
+    srcTag,
+  );
+}
+
 function renderActiveTurn(): void {
   if (!currentBoardcast || currentBoardcast.turns.length === 0) {
+    currentForkCodes = null;
     forkTurnMetaEl.textContent = "—";
     setLinkState(forkP1Link, null, "Fork turn as P1", true);
     setLinkState(forkP2Link, null, "Fork as P2", true);
@@ -917,12 +1383,19 @@ function renderActiveTurn(): void {
     renderTimePill("day");
     clearEl(topSideBoardEl);
     clearEl(bottomSideBoardEl);
+    if (boardArrowLayer) clearEl(boardArrowLayer);
     dividerLabelEl.textContent = "No turns in this Boardcast replay";
     return;
   }
 
   const turns = currentBoardcast.turns;
   const turn = turns[activeTurnIndex]!;
+  const steps = getTurnSteps(turn);
+  const activeStep =
+    activeStepIndex >= 0 && activeStepIndex < steps.length ? steps[activeStepIndex]! : null;
+
+  const p1Board = activeStep ? activeStep.p1 : turn.p1;
+  const p2Board = activeStep ? activeStep.p2 : turn.p2;
   const p1Name = currentBoardcast.players.p1 || turn.p1.label;
   const p2Name = currentBoardcast.players.p2 || turn.p2.label;
   const activeName = turn.activePlayer === "p1" ? p1Name : p2Name;
@@ -934,35 +1407,64 @@ function renderActiveTurn(): void {
   boardTurnPill.textContent = `Turn ${turn.turnNumber} · ${activeName}`;
   renderTimePill(turn.timeOfDay);
 
-  // Fork bar (single crisp primary CTA + quiet secondary CTA + copy)
-  forkTurnMetaEl.textContent = `Turn ${turn.turnNumber} · ${formatTime(turn.snapshotSec ?? turn.tStartSec)}`;
-  setLinkState(forkP1Link, turn.forkP1Url, `Fork T${turn.turnNumber} as ${p1Name}`, true);
-  setLinkState(forkP2Link, turn.forkP2Url, `As ${p2Name}`, true);
+  // Active play callout card
+  renderPlayCallout(turn, steps, activeStep);
+
+  // Dynamic fork codes (reflect live step + any Life adjustments!)
+  currentForkCodes = computeActiveForkCodes(turn, p1Board, p2Board);
+  forkTurnMetaEl.textContent =
+    `Turn ${turn.turnNumber} · ${formatTime(activeStep?.tSec ?? turn.snapshotSec ?? turn.tStartSec)}`;
+  setLinkState(forkP1Link, currentForkCodes?.forkP1Url ?? turn.forkP1Url, `Fork T${turn.turnNumber} as ${p1Name}`, true);
+  setLinkState(forkP2Link, currentForkCodes?.forkP2Url ?? turn.forkP2Url, `As ${p2Name}`, true);
   copyForkBtn.disabled = false;
   copyForkBtn.textContent = perspectiveFlipped ? "Copy P2 code" : "Copy P1 code";
 
-  // Digital Mirror Board (respect perspective flip)
+  // Digital Mirror Board (respect perspective flip + active step state)
   const topKey: PalworldPlayerSide = perspectiveFlipped ? "p1" : "p2";
   const bottomKey: PalworldPlayerSide = perspectiveFlipped ? "p2" : "p1";
-  renderSideBoard(topSideBoardEl, topKey, turn[topKey], turn.activePlayer === topKey, "Opponent");
-  renderSideBoard(bottomSideBoardEl, bottomKey, turn[bottomKey], turn.activePlayer === bottomKey, "You");
+  const topBoard = topKey === "p1" ? p1Board : p2Board;
+  const bottomBoard = bottomKey === "p1" ? p1Board : p2Board;
+  renderSideBoard(topSideBoardEl, turn, topKey, topBoard, turn.activePlayer === topKey, "Opponent", activeStep);
+  renderSideBoard(bottomSideBoardEl, turn, bottomKey, bottomBoard, turn.activePlayer === bottomKey, "You", activeStep);
 
-  dividerLabelEl.textContent = `Turn ${turn.turnNumber} · ${activeName} to act · ${turn.events.length} action${
-    turn.events.length === 1 ? "" : "s"
-  }`;
+  dividerLabelEl.textContent = activeStep
+    ? `Turn ${turn.turnNumber} · Play ${activeStepIndex + 1}/${steps.length} · ${formatTime(activeStep.tSec)}`
+    : `Turn ${turn.turnNumber} · ${activeName} to act · ${turn.events.length} action${turn.events.length === 1 ? "" : "s"}`;
 
-  // Auto-populate Spotlight with first visible card if nothing pinned yet
-  if (!pinnedCardId && !selectedCardId) {
-    const firstCard =
-      turn[bottomKey].pals[0]?.cardId ??
-      turn[topKey].pals[0]?.cardId ??
-      turn[bottomKey].structures[0]?.cardId ??
+  // Draw SVG targeting / assignment / KO arrows after DOM layout settles
+  window.requestAnimationFrame(() => drawBoardArrows(activeStep));
+
+  // Auto-populate Spotlight with acting card or first visible card if nothing pinned yet
+  if (!pinnedCardId) {
+    const focusCard =
+      activeStep?.actingCardId ??
+      bottomBoard.pals[0]?.cardId ??
+      topBoard.pals[0]?.cardId ??
+      bottomBoard.structures[0]?.cardId ??
       turn.events.find((e) => e.cardId)?.cardId ??
       null;
-    if (firstCard) renderSpotlight(firstCard);
+    if (focusCard && focusCard !== selectedCardId) renderSpotlight(focusCard);
   }
 
   renderEventLog();
+}
+
+function selectStep(nextStepIdx: number, opts: { seekVideo: boolean; announceStep: boolean }): void {
+  if (!currentBoardcast) return;
+  const turn = currentBoardcast.turns[activeTurnIndex];
+  if (!turn) return;
+  const steps = getTurnSteps(turn);
+  if (steps.length === 0) return;
+  const clamped = Math.max(0, Math.min(steps.length - 1, nextStepIdx));
+  activeStepIndex = clamped;
+  renderActiveTurn();
+  const step = steps[clamped]!;
+  if (opts.seekVideo) {
+    seekActiveStream(step.tSec);
+  }
+  if (opts.announceStep) {
+    announce(`Turn ${turn.turnNumber}, play ${clamped + 1} of ${steps.length}: ${step.headline}`);
+  }
 }
 
 function renderEventLog(): void {
@@ -982,6 +1484,12 @@ function renderEventLog(): void {
   }
 
   const activeTurn = currentBoardcast.turns[activeTurnIndex];
+  const activeSteps = activeTurn ? getTurnSteps(activeTurn) : [];
+  const activeEventIdx =
+    activeStepIndex >= 0 && activeStepIndex < activeSteps.length
+      ? activeSteps[activeStepIndex]!.eventIndex
+      : -1;
+
   const list: readonly BoardcastEvent[] =
     eventScope === "turn" ? (activeTurn?.events ?? []) : currentBoardcast.events;
 
@@ -998,11 +1506,13 @@ function renderEventLog(): void {
     return;
   }
 
-  for (const ev of list) {
+  for (let i = 0; i < list.length; i += 1) {
+    const ev = list[i]!;
     const li = document.createElement("li");
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "event-card";
+    const isCurrentStep = eventScope === "turn" && i === activeEventIdx;
+    btn.className = `event-card${isCurrentStep ? " is-active-step" : ""}`;
 
     const topRow = document.createElement("div");
     topRow.className = "event-card-top";
@@ -1038,7 +1548,12 @@ function renderEventLog(): void {
     topRow.appendChild(summary);
     btn.appendChild(topRow);
 
-    if (ev.effectText) {
+    if (ev.subEffects && ev.subEffects.length > 0) {
+      const effect = document.createElement("p");
+      effect.className = "event-effect";
+      effect.textContent = ev.subEffects.join("\n");
+      btn.appendChild(effect);
+    } else if (ev.effectText) {
       const effect = document.createElement("p");
       effect.className = "event-effect";
       effect.textContent = ev.effectText;
@@ -1050,6 +1565,19 @@ function renderEventLog(): void {
         const matchedIdx = currentBoardcast.turns.findIndex((t) => t.turnNumber === ev.turnNumber);
         if (matchedIdx >= 0 && matchedIdx !== activeTurnIndex) {
           selectTurn(matchedIdx, { seekVideo: false, scrollChip: true, announceTurn: false });
+        }
+      }
+      const currTurn = currentBoardcast?.turns[activeTurnIndex];
+      if (currTurn) {
+        const currSteps = getTurnSteps(currTurn);
+        const targetEvIdx =
+          eventScope === "turn"
+            ? i
+            : currTurn.events.findIndex((e) => e.tSec === ev.tSec && e.summary === ev.summary);
+        const stepIdx = currSteps.findIndex((s) => s.eventIndex === targetEvIdx);
+        if (stepIdx >= 0) {
+          activeStepIndex = stepIdx;
+          renderActiveTurn();
         }
       }
       seekActiveStream(ev.tSec);
@@ -1139,10 +1667,12 @@ function selectTurn(
   if (!currentBoardcast || currentBoardcast.turns.length === 0) return;
   const clamped = Math.max(0, Math.min(currentBoardcast.turns.length - 1, index));
   activeTurnIndex = clamped;
+  const turn = currentBoardcast.turns[activeTurnIndex]!;
+  activeStepIndex = getDefaultStepIndexForTurn(turn);
+
   renderTurnStrip();
   renderActiveTurn();
 
-  const turn = currentBoardcast.turns[activeTurnIndex]!;
   if (opts.scrollChip) {
     const activeChip = turnStripEl.querySelector<HTMLButtonElement>(".turn-chip.is-active");
     activeChip?.scrollIntoView({
@@ -1152,11 +1682,55 @@ function selectTurn(
     });
   }
   if (opts.seekVideo) {
-    seekActiveStream(turn.tStartSec);
+    const steps = getTurnSteps(turn);
+    const seekT = activeStepIndex >= 0 && steps[activeStepIndex] ? steps[activeStepIndex]!.tSec : turn.tStartSec;
+    seekActiveStream(seekT);
   }
   if (opts.announceTurn) {
     const who = currentBoardcast.players[turn.activePlayer] || turn.activePlayer.toUpperCase();
     announce(`Turn ${turn.turnNumber}, ${who} active at ${formatTime(turn.tStartSec)}`);
+  }
+}
+
+// --- Multi-Match Library Selector ---
+
+function renderLibrarySelector(): void {
+  clearEl(librarySelectEl);
+  if (libraryMatches.length <= 1) {
+    libraryWrapEl.hidden = true;
+    matchTitleEl.hidden = false;
+    return;
+  }
+  for (const m of libraryMatches) {
+    const opt = document.createElement("option");
+    opt.value = m.dataUrl;
+    opt.textContent = m.turns ? `${m.title} (${m.turns}T)` : m.title;
+    if (currentBoardcast && currentBoardcast.id === m.id) {
+      opt.selected = true;
+    }
+    librarySelectEl.appendChild(opt);
+  }
+  libraryWrapEl.hidden = false;
+  matchTitleEl.hidden = true;
+}
+
+async function fetchLibraryManifest(): Promise<void> {
+  try {
+    const resp = await fetch("/boardcast-library.json");
+    if (!resp.ok) return;
+    const raw = (await resp.json()) as { matches?: unknown };
+    if (!Array.isArray(raw.matches)) return;
+    libraryMatches = raw.matches.filter(
+      (m): m is LibraryEntry =>
+        typeof m === "object" &&
+        m !== null &&
+        typeof (m as Record<string, unknown>).id === "string" &&
+        typeof (m as Record<string, unknown>).title === "string" &&
+        typeof (m as Record<string, unknown>).dataUrl === "string",
+    );
+    renderLibrarySelector();
+  } catch {
+    // Library manifest is optional; fail silently.
   }
 }
 
@@ -1176,6 +1750,7 @@ function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): v
   currentBoardcast = doc;
   pinnedCardId = null;
   selectedCardId = null;
+  lifeOverrides.clear();
 
   matchTitleEl.textContent = doc.title || doc.id || "Palworld TCG Replay";
   document.title = `${matchTitleEl.textContent} · Palworld Boardcast`;
@@ -1198,12 +1773,15 @@ function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): v
         )
       : 0;
   activeTurnIndex = Math.min(Math.max(0, initialIdx), Math.max(0, doc.turns.length - 1));
+  const initialTurn = doc.turns[activeTurnIndex];
+  activeStepIndex = initialTurn ? getDefaultStepIndexForTurn(initialTurn) : -1;
 
   setupVideoSource(doc);
   renderTurnStrip();
   renderActiveTurn();
   renderInferredDeckPanel();
-  updateStreamClockDisplay(doc.turns[activeTurnIndex]?.tStartSec ?? 0);
+  renderLibrarySelector();
+  updateStreamClockDisplay(initialTurn?.tStartSec ?? 0);
 
   setStatus("ready", `${doc.turns.length} turns · ${originLabel}`);
   announce(`Loaded ${matchTitleEl.textContent} with ${doc.turns.length} turns.`);
@@ -1265,6 +1843,14 @@ async function fetchInitialBoardcast(url: string, label: string, silent404: bool
 
 // --- Event Listeners ---
 
+librarySelectEl.addEventListener("change", () => {
+  const url = librarySelectEl.value;
+  if (url && isSafeMediaUrl(url)) {
+    const match = libraryMatches.find((m) => m.dataUrl === url);
+    void fetchInitialBoardcast(url, match?.id ?? "match.json", false);
+  }
+});
+
 boardcastFileInput.addEventListener("change", () => {
   const file = boardcastFileInput.files?.[0];
   if (file) void loadFromFile(file);
@@ -1305,6 +1891,14 @@ nextTurnBtn.addEventListener("click", () => {
   selectTurn(activeTurnIndex + 1, { seekVideo: true, scrollChip: true, announceTurn: true });
 });
 
+prevStepBtn.addEventListener("click", () => {
+  selectStep(activeStepIndex - 1, { seekVideo: true, announceStep: true });
+});
+
+nextStepBtn.addEventListener("click", () => {
+  selectStep(activeStepIndex + 1, { seekVideo: true, announceStep: true });
+});
+
 eventsScopeTurnBtn.addEventListener("click", () => {
   eventScope = "turn";
   renderEventLog();
@@ -1328,7 +1922,9 @@ deckTabP2.addEventListener("click", () => {
 copyForkBtn.addEventListener("click", () => {
   const turn = currentBoardcast?.turns[activeTurnIndex];
   if (!turn) return;
-  const code = perspectiveFlipped ? turn.forkP2Code : turn.forkP1Code;
+  const code = perspectiveFlipped
+    ? (currentForkCodes?.forkP2Code ?? turn.forkP2Code)
+    : (currentForkCodes?.forkP1Code ?? turn.forkP1Code);
   void copyWithFeedback(copyForkBtn, code, "Copied code");
 });
 
@@ -1371,11 +1967,31 @@ window.addEventListener("keydown", (ev) => {
   } else if (ev.key === "ArrowRight") {
     ev.preventDefault();
     selectTurn(activeTurnIndex + 1, { seekVideo: true, scrollChip: true, announceTurn: true });
+  } else if (ev.key === "ArrowUp" || ev.key === "[") {
+    ev.preventDefault();
+    selectStep(activeStepIndex - 1, { seekVideo: true, announceStep: true });
+  } else if (ev.key === "ArrowDown" || ev.key === "]") {
+    ev.preventDefault();
+    selectStep(activeStepIndex + 1, { seekVideo: true, announceStep: true });
   }
 });
 
+// Redraw targeting arrows on container resize so curves stay locked onto card centers.
+if (typeof ResizeObserver === "function") {
+  const ro = new ResizeObserver(() => {
+    if (!currentBoardcast) return;
+    const turn = currentBoardcast.turns[activeTurnIndex];
+    if (!turn) return;
+    const steps = getTurnSteps(turn);
+    const activeStep = activeStepIndex >= 0 && activeStepIndex < steps.length ? steps[activeStepIndex]! : null;
+    drawBoardArrows(activeStep);
+  });
+  ro.observe(mirrorBoardEl);
+}
+
 // Initialize default time pill icon on boot
 renderTimePill("day");
+void fetchLibraryManifest();
 
 // Boot: load `?data=` if given, else probe `/boardcast-data.json` from `serve.mjs --boardcast`.
 if (initialDataUrl && isSafeMediaUrl(initialDataUrl)) {
