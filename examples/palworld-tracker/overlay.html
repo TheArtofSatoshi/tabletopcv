@@ -4,7 +4,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Palworld TCG Broadcast &amp; Match Tracker · TabletopCV</title>
+  <title>Palworld TCG Live Match Tracker · TabletopCV</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap"
+    crossorigin="anonymous"
+  />
   <link rel="stylesheet" href="overlay.css" />
   <script type="module" src="overlay.js"></script>
 </head>
@@ -12,21 +19,36 @@
   <div id="app" class="app">
     <header class="topbar" id="topbar">
       <div class="brand-group">
-        <span class="brand-mark">PALWORLD TCG</span>
-        <span class="brand-sub">TabletopCV Live Match &amp; Broadcast Tracker</span>
+        <span class="brand-mark">
+          <svg class="ui-icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="12" height="16" rx="2"></rect>
+            <path d="M9 4h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-2"></path>
+          </svg>
+          <span>Palworld TCG</span>
+        </span>
+        <span class="topbar-sep" aria-hidden="true">/</span>
+        <span class="brand-sub">Live match tracker</span>
       </div>
+
       <div class="toolbar">
-        <span id="status-badge" class="pill pill-idle">Loading release…</span>
-        <button id="camera-btn" type="button" class="btn">Use Camera / Capture</button>
-        <label class="btn btn-file">
-          <span>Open Video / Image</span>
-          <input id="media-input" type="file" accept="video/*,image/*" hidden />
-        </label>
+        <span id="status-badge" class="status-text status-idle">Loading release…</span>
+        <button id="camera-btn" type="button" class="btn">Camera</button>
+        <div class="file-btn-wrap">
+          <input id="media-input" type="file" accept="video/*,image/*" class="visually-hidden" />
+          <label for="media-input" class="btn btn-file">Open media</label>
+        </div>
         <button id="time-btn" type="button" class="btn">Day</button>
-        <button id="obs-btn" type="button" class="btn">OBS Mode</button>
-        <button id="export-btn" type="button" class="btn">Export Timeline JSON</button>
-        <button id="export-boardcast-btn" type="button" class="btn btn-accent">Export Boardcast JSON</button>
-        <a id="boardcast-link" href="/boardcast" class="btn btn-link">Boardcast ↗</a>
+        <button id="obs-btn" type="button" class="btn btn-ghost">OBS mode</button>
+        <button id="export-btn" type="button" class="btn btn-ghost">Timeline JSON</button>
+        <button id="export-boardcast-btn" type="button" class="btn btn-primary">Export Boardcast</button>
+        <a id="boardcast-link" href="/boardcast" class="btn btn-ghost">
+          <span>Boardcast</span>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M15 3h6v6"></path>
+            <path d="M10 14 21 3"></path>
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+          </svg>
+        </a>
       </div>
     </header>
 
@@ -34,13 +56,14 @@
       <section class="stage-column">
         <div class="player-strip player-p2" id="p2-strip">
           <div class="player-id">
+            <span class="player-dot dot-p2" aria-hidden="true"></span>
             <span class="player-tag">P2</span>
             <input id="p2-name" class="player-name-input" type="text" value="Opponent" aria-label="Player 2 name" />
           </div>
           <div class="metric-group">
-            <div class="metric"><span class="metric-label">Souls</span><span id="p2-souls" class="metric-value">0 ready / 0 rest</span></div>
+            <div class="metric"><span class="metric-label">Souls</span><span id="p2-souls" class="metric-value">0 ready · 0 rest</span></div>
             <div class="metric"><span class="metric-label">Base Pals</span><span id="p2-pals" class="metric-value">0 / 5</span></div>
-            <div class="metric"><span class="metric-label">Ready Strike</span><span id="p2-strike" class="metric-value">0</span></div>
+            <div class="metric"><span class="metric-label">Ready strike</span><span id="p2-strike" class="metric-value">0</span></div>
             <div class="metric"><span class="metric-label">Structures</span><span id="p2-structs" class="metric-value">0</span></div>
             <div class="metric metric-deck">
               <span class="metric-label">Deck</span>
@@ -56,20 +79,23 @@
           <img id="still" class="stage-media" alt="Tabletop scene" hidden />
           <canvas id="hud-canvas" class="hud-canvas"></canvas>
           <div id="stage-placeholder" class="stage-placeholder">
-            <p class="placeholder-title">Drop a Palworld match video/photo, or start Camera / Capture</p>
-            <p class="placeholder-sub">Tracks P1/P2 Base Pals, landscape Structures, Standing vs Rested Souls, and Graveyard via TabletopCV BoardGraph.</p>
+            <p class="placeholder-title">Drop a Palworld match video or photo, or start Camera</p>
+            <p class="placeholder-sub">
+              Tracks P1 and P2 Base Pals, landscape Structures, standing vs rested Souls, and Graveyard via TabletopCV BoardGraph.
+            </p>
           </div>
         </div>
 
         <div class="player-strip player-p1" id="p1-strip">
           <div class="player-id">
+            <span class="player-dot dot-p1" aria-hidden="true"></span>
             <span class="player-tag">P1</span>
             <input id="p1-name" class="player-name-input" type="text" value="Player 1" aria-label="Player 1 name" />
           </div>
           <div class="metric-group">
-            <div class="metric"><span class="metric-label">Souls</span><span id="p1-souls" class="metric-value">0 ready / 0 rest</span></div>
+            <div class="metric"><span class="metric-label">Souls</span><span id="p1-souls" class="metric-value">0 ready · 0 rest</span></div>
             <div class="metric"><span class="metric-label">Base Pals</span><span id="p1-pals" class="metric-value">0 / 5</span></div>
-            <div class="metric"><span class="metric-label">Ready Strike</span><span id="p1-strike" class="metric-value">0</span></div>
+            <div class="metric"><span class="metric-label">Ready strike</span><span id="p1-strike" class="metric-value">0</span></div>
             <div class="metric"><span class="metric-label">Structures</span><span id="p1-structs" class="metric-value">0</span></div>
             <div class="metric metric-deck">
               <span class="metric-label">Deck</span>
@@ -84,7 +110,7 @@
       <aside class="rail">
         <section class="panel spotlight-panel">
           <div class="panel-head">
-            <h2>Featured Card</h2>
+            <h2>Featured card</h2>
             <span id="spotlight-id" class="mono-tag">—</span>
           </div>
           <div id="spotlight-body" class="spotlight-body">
@@ -94,7 +120,7 @@
 
         <section class="panel inferred-deck-panel" id="inferred-deck-panel">
           <div class="panel-head">
-            <h2>Inferred Decklists</h2>
+            <h2>Inferred decklists</h2>
             <div class="inferred-deck-head-controls">
               <div class="deck-tabs" role="group" aria-label="Player inferred deck">
                 <button id="inferred-tab-p1" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">P1</button>
@@ -114,37 +140,37 @@
               <span id="inferred-deck-summary" class="mono-tag">0 main · 0 soul</span>
             </div>
             <ul id="inferred-deck-list" class="inferred-deck-list">
-              <li class="empty-note">Cards detected on the table will populate each player's inferred decklist.</li>
+              <li class="empty-note">Cards detected on the table populate each player's inferred decklist.</li>
             </ul>
             <div class="inferred-deck-actions">
-              <button id="copy-deck-btn" type="button" class="mini-btn" disabled>Copy List</button>
+              <button id="copy-deck-btn" type="button" class="mini-btn" disabled>Copy list</button>
               <a
                 id="open-pwc-link"
                 class="mini-btn mini-link is-disabled"
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-disabled="true"
-              >Open in PalworldCenter ↗</a>
+              >Open in PalworldCenter</a>
             </div>
           </div>
         </section>
 
         <section class="panel deck-panel" id="deck-panel">
           <div class="panel-head">
-            <h2>Decklist Prior (Optional)</h2>
-            <button id="apply-deck-btn" type="button" class="mini-btn">Apply Prior</button>
+            <h2>Decklist prior</h2>
+            <button id="apply-deck-btn" type="button" class="mini-btn">Apply prior</button>
           </div>
           <textarea
             id="decklist-input"
             class="deck-input"
             rows="3"
-            placeholder="Paste card IDs or decklist (e.g. 4 EBP01-001, 4 ETD01-001) to soft-boost recognition under glare"
+            placeholder="Paste card IDs or decklist (e.g. 4 EBP01-001, 4 ETD01-001)"
           ></textarea>
         </section>
 
         <section class="panel feed-panel">
           <div class="panel-head">
-            <h2>Match Play-by-Play</h2>
+            <h2>Match play-by-play</h2>
             <span id="event-count" class="mono-tag">0 events</span>
           </div>
           <ul id="event-list" class="event-list"></ul>

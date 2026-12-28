@@ -3,7 +3,7 @@
 // Synchronizes YouTube IFrame / local `<video>` playback with automatic turn chips,
 // a Digital Mirror Board, effect-annotated play-by-play, Card Inspector Spotlight,
 // inferred decklists, and per-turn `PWCF.` Fork-Turn-to-Play links.
-// Uses pure `document.createElement` + `textContent` (zero `innerHTML`).
+// Uses pure `document.createElement` + `document.createElementNS` + `textContent` (zero `innerHTML`).
 
 import type {
   BoardcastEvent,
@@ -24,6 +24,7 @@ const matchEventEl = byId<HTMLElement>("match-event");
 const statusBadge = byId<HTMLElement>("status-badge");
 const boardcastFileInput = byId<HTMLInputElement>("boardcast-file");
 const flipBtn = byId<HTMLButtonElement>("flip-btn");
+const flipBtnLabel = byId<HTMLElement>("flip-btn-label");
 const turnReadoutEl = byId<HTMLElement>("turn-readout");
 const prevTurnBtn = byId<HTMLButtonElement>("prev-turn-btn");
 const nextTurnBtn = byId<HTMLButtonElement>("next-turn-btn");
@@ -87,12 +88,52 @@ let currentStreamSec = 0;
 let copyResetTimer: number | null = null;
 let localObjectUrl: string | null = null;
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function createSvgIcon(kind: "sun" | "moon" | "external"): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "ui-icon");
+
+  const add = (tag: string, attrs: Record<string, string>): void => {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.appendChild(node);
+  };
+
+  if (kind === "sun") {
+    add("circle", { cx: "12", cy: "12", r: "4" });
+    add("path", { d: "M12 2v2" });
+    add("path", { d: "M12 20v2" });
+    add("path", { d: "m4.93 4.93 1.41 1.41" });
+    add("path", { d: "m17.66 17.66 1.41 1.41" });
+    add("path", { d: "M2 12h2" });
+    add("path", { d: "M20 12h2" });
+    add("path", { d: "m6.34 17.66-1.41 1.41" });
+    add("path", { d: "m19.07 4.93-1.41 1.41" });
+  } else if (kind === "moon") {
+    add("path", { d: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" });
+  } else {
+    add("path", { d: "M15 3h6v6" });
+    add("path", { d: "M10 14 21 3" });
+    add("path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" });
+  }
+
+  return svg;
+}
+
 function clearEl(el: HTMLElement): void {
   while (el.firstChild) el.removeChild(el.firstChild);
 }
 
+function formatCardKind(kind: string): string {
+  if (!kind) return "Card";
+  return kind.charAt(0).toUpperCase() + kind.slice(1).toLowerCase();
+}
+
 function setStatus(kind: "idle" | "ready" | "error", text: string): void {
-  statusBadge.className = `pill pill-${kind}`;
+  statusBadge.className = `status-text status-${kind}`;
   statusBadge.textContent = text;
 }
 
@@ -173,8 +214,19 @@ function createCardArtElement(
   return img;
 }
 
-function setLinkState(link: HTMLAnchorElement, href: string | null, label: string): void {
-  link.textContent = label;
+function setLinkState(
+  link: HTMLAnchorElement,
+  href: string | null,
+  label: string,
+  withExternalIcon = false,
+): void {
+  clearEl(link);
+  const textSpan = document.createElement("span");
+  textSpan.textContent = label;
+  link.appendChild(textSpan);
+  if (withExternalIcon) {
+    link.appendChild(createSvgIcon("external"));
+  }
   if (isSafeHttpUrl(href)) {
     link.href = href;
     link.removeAttribute("aria-disabled");
@@ -290,7 +342,7 @@ function setupVideoSource(boardcast: PalworldBoardcastV1): void {
       `?enablejsapi=1&rel=0&playsinline=1&start=${startSec}${originParam}`;
     ytIframe.hidden = false;
     videoPlaceholder.hidden = true;
-    sourceBadge.className = "pill pill-ready";
+    sourceBadge.className = "meta-chip";
     sourceBadge.textContent = `YouTube · ${src.youtubeId}`;
     return;
   }
@@ -302,18 +354,18 @@ function setupVideoSource(boardcast: PalworldBoardcastV1): void {
     localVideo.src = resolvedVideoUrl;
     localVideo.hidden = false;
     videoPlaceholder.hidden = true;
-    sourceBadge.className = "pill pill-ready";
-    sourceBadge.textContent = "Local Video";
+    sourceBadge.className = "meta-chip";
+    sourceBadge.textContent = "Local video";
     return;
   }
 
   ytIframe.removeAttribute("src");
   localVideo.removeAttribute("src");
-  sourceBadge.className = "pill pill-idle";
-  sourceBadge.textContent = src.type === "frames" ? "Frames Replay" : "No Stream";
+  sourceBadge.className = "meta-chip";
+  sourceBadge.textContent = src.type === "frames" ? "Frames replay" : "No stream";
   videoPlaceholderTitle.textContent = "Frames-only Boardcast replay";
   videoPlaceholderSub.textContent =
-    "Use the Turn Scrubber or ← / → keys to step through turns, or attach a matching local MP4/WebM recording below.";
+    "Use the turn scrubber or arrow keys to step through turns, or attach a matching local MP4/WebM recording below.";
 }
 
 function handlePlaybackTimeSample(tSec: number): void {
@@ -388,7 +440,7 @@ localVideoInput.addEventListener("change", () => {
   videoPlaceholder.hidden = true;
   localVideo.hidden = false;
   localVideo.src = localObjectUrl;
-  sourceBadge.className = "pill pill-ready";
+  sourceBadge.className = "meta-chip";
   sourceBadge.textContent = file.name;
   const turn = currentBoardcast?.turns[activeTurnIndex];
   if (turn) {
@@ -434,14 +486,14 @@ function renderSpotlight(cardId: string | null, fallbackName?: string | null): v
     span.textContent = txt;
     pills.appendChild(span);
   };
-  addPill(meta.kind.toUpperCase());
+  addPill(formatCardKind(meta.kind));
   if (meta.color) addPill(meta.color);
-  if (meta.cost !== null && meta.cost !== undefined) addPill(`◇ ${meta.cost}`);
-  if (meta.power !== null && meta.power !== undefined) addPill(`PWR ${meta.power}`);
-  if (meta.durability !== null && meta.durability !== undefined) addPill(`DUR ${meta.durability}`);
-  if (meta.strike !== null && meta.strike !== undefined) addPill(`STR ${meta.strike}`);
-  if (meta.lucky) addPill("☆ Lucky");
-  if (meta.quick) addPill("⚡ Quick");
+  if (meta.cost !== null && meta.cost !== undefined) addPill(`Cost ${meta.cost}`);
+  if (meta.power !== null && meta.power !== undefined) addPill(`Power ${meta.power}`);
+  if (meta.durability !== null && meta.durability !== undefined) addPill(`Durability ${meta.durability}`);
+  if (meta.strike !== null && meta.strike !== undefined) addPill(`Strike ${meta.strike}`);
+  if (meta.lucky) addPill("Lucky");
+  if (meta.quick) addPill("Quick");
   for (const el of meta.elements ?? []) addPill(el);
   for (const wk of meta.workSuitability ?? []) addPill(wk);
   spotlightBody.appendChild(pills);
@@ -459,7 +511,10 @@ function renderSpotlight(cardId: string | null, fallbackName?: string | null): v
     link.href = meta.palworldCenterUrl;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.textContent = "Open on PalworldCenter.com ↗";
+    const span = document.createElement("span");
+    span.textContent = "Open on PalworldCenter.com";
+    link.appendChild(span);
+    link.appendChild(createSvgIcon("external"));
     spotlightBody.appendChild(link);
   }
 }
@@ -501,21 +556,26 @@ function renderSideBoard(
   const idWrap = document.createElement("div");
   idWrap.className = "side-id";
 
-  const sideTag = document.createElement("span");
-  sideTag.className = `pill pill-${sideKey}`;
-  sideTag.textContent = sideKey.toUpperCase();
-  idWrap.appendChild(sideTag);
+  const sideDot = document.createElement("span");
+  sideDot.className = `side-dot side-${sideKey}`;
+  sideDot.setAttribute("aria-hidden", "true");
+  idWrap.appendChild(sideDot);
 
   const nameEl = document.createElement("span");
   nameEl.className = "side-name";
-  nameEl.textContent = `${board.label} (${roleLabel})`;
+  nameEl.textContent = board.label;
   idWrap.appendChild(nameEl);
 
+  const roleEl = document.createElement("span");
+  roleEl.className = "side-role";
+  roleEl.textContent = `${sideKey.toUpperCase()} · ${roleLabel}`;
+  idWrap.appendChild(roleEl);
+
   if (isActiveTurn) {
-    const activePill = document.createElement("span");
-    activePill.className = "pill pill-ready";
-    activePill.textContent = "ACTIVE";
-    idWrap.appendChild(activePill);
+    const activeTag = document.createElement("span");
+    activeTag.className = "active-tag";
+    activeTag.textContent = "Active";
+    idWrap.appendChild(activeTag);
   }
   header.appendChild(idWrap);
 
@@ -530,17 +590,20 @@ function renderSideBoard(
     stats.appendChild(span);
   };
   addStat("Life", String(board.life));
-  addStat("PWR", String(board.totalPower));
-  addStat("Ready STR", String(board.standingStrike));
+  addStat("Power", String(board.totalPower));
+  addStat("Strike", String(board.standingStrike));
   addStat("Deck", String(board.deckRemaining));
   header.appendChild(stats);
   container.appendChild(header);
 
-  // Base Pals (5 slots)
-  const palsLabel = document.createElement("div");
+  // Base Pals (5 aligned slots)
+  const palsHead = document.createElement("div");
+  palsHead.className = "zone-row-head";
+  const palsLabel = document.createElement("span");
   palsLabel.className = "zone-label";
   palsLabel.textContent = `Base Pals (${board.pals.length} / 5)`;
-  container.appendChild(palsLabel);
+  palsHead.appendChild(palsLabel);
+  container.appendChild(palsHead);
 
   const palsGrid = document.createElement("div");
   palsGrid.className = "pals-grid";
@@ -550,7 +613,8 @@ function renderSideBoard(
     if (!pal) {
       const emptySlot = document.createElement("div");
       emptySlot.className = "pal-slot-empty";
-      emptySlot.textContent = `Slot ${slot + 1}`;
+      emptySlot.textContent = String(slot + 1);
+      emptySlot.setAttribute("aria-label", `Empty Base Pal slot ${slot + 1}`);
       palsGrid.appendChild(emptySlot);
       continue;
     }
@@ -584,7 +648,7 @@ function renderSideBoard(
     if (pal.orientation === "rest") {
       const restTag = document.createElement("span");
       restTag.className = "orient-tag";
-      restTag.textContent = "REST";
+      restTag.textContent = "Rest";
       frame.appendChild(restTag);
     }
     cardBtn.appendChild(frame);
@@ -596,27 +660,27 @@ function renderSideBoard(
     nameTxt.textContent = pal.name;
     metaBar.appendChild(nameTxt);
 
-    const badges = document.createElement("div");
-    badges.className = "card-badges";
+    const statLine = document.createElement("div");
+    statLine.className = "card-stats-line";
     if (pal.power !== null) {
       const pwr = document.createElement("span");
-      pwr.className = "stat-chip stat-pwr";
+      pwr.className = "stat-pwr";
       pwr.textContent = `P ${pal.power}`;
-      badges.appendChild(pwr);
+      statLine.appendChild(pwr);
     }
     if (pal.strike !== null) {
       const str = document.createElement("span");
-      str.className = "stat-chip stat-str";
+      str.className = "stat-str";
       str.textContent = `S ${pal.strike}`;
-      badges.appendChild(str);
+      statLine.appendChild(str);
     }
     if (pal.assignedTo) {
       const asgn = document.createElement("span");
-      asgn.className = "stat-chip stat-assign";
-      asgn.textContent = "⚒ Assigned";
-      badges.appendChild(asgn);
+      asgn.className = "stat-assign";
+      asgn.textContent = "Assigned";
+      statLine.appendChild(asgn);
     }
-    metaBar.appendChild(badges);
+    metaBar.appendChild(statLine);
     cardBtn.appendChild(metaBar);
 
     cardBtn.addEventListener("mouseenter", () => previewCard(pal.cardId, pal.name));
@@ -626,7 +690,7 @@ function renderSideBoard(
   }
   container.appendChild(palsGrid);
 
-  // Structures & Gears row
+  // Structures & Gears compact horizontal strip
   if (board.structures.length > 0 || board.gears.length > 0) {
     const supportLabel = document.createElement("div");
     supportLabel.className = "zone-label";
@@ -662,7 +726,7 @@ function renderSideBoard(
         if (st.orientation === "rest") {
           const restTag = document.createElement("span");
           restTag.className = "orient-tag";
-          restTag.textContent = "REST";
+          restTag.textContent = "Rest";
           frame.appendChild(restTag);
         }
         btn.appendChild(frame);
@@ -675,13 +739,13 @@ function renderSideBoard(
         metaBar.appendChild(nm);
 
         if (st.durability !== null) {
-          const badges = document.createElement("div");
-          badges.className = "card-badges";
+          const statLine = document.createElement("div");
+          statLine.className = "card-stats-line";
           const dur = document.createElement("span");
-          dur.className = "stat-chip stat-dur";
-          dur.textContent = `DUR ${st.durability}`;
-          badges.appendChild(dur);
-          metaBar.appendChild(badges);
+          dur.className = "stat-dur";
+          dur.textContent = `Dur ${st.durability}`;
+          statLine.appendChild(dur);
+          metaBar.appendChild(statLine);
         }
         btn.appendChild(metaBar);
 
@@ -705,7 +769,7 @@ function renderSideBoard(
         btn.dataset.cardId = gear.cardId;
         const nm = document.createElement("span");
         nm.className = "card-name";
-        nm.textContent = `${gear.name}${gear.orientation === "rest" ? " (Rest)" : ""}`;
+        nm.textContent = `${gear.name}${gear.orientation === "rest" ? " · Rested" : ""}`;
         btn.appendChild(nm);
         btn.addEventListener("mouseenter", () => previewCard(gear.cardId, gear.name));
         btn.addEventListener("focus", () => previewCard(gear.cardId, gear.name));
@@ -748,7 +812,7 @@ function renderSideBoard(
 
   const soulCount = document.createElement("span");
   soulCount.className = "soul-count-text";
-  soulCount.textContent = `${board.souls.standing} ready / ${board.souls.rested} rest (${board.souls.total})`;
+  soulCount.textContent = `${board.souls.standing} ready · ${board.souls.rested} rest (${board.souls.total})`;
   soulZone.appendChild(soulCount);
   economy.appendChild(soulZone);
 
@@ -768,13 +832,13 @@ function renderSideBoard(
   } else {
     const gyEmpty = document.createElement("span");
     gyEmpty.className = "pile-chip";
-    gyEmpty.textContent = "GY: 0";
+    gyEmpty.textContent = "GY 0";
     pilesZone.appendChild(gyEmpty);
   }
 
   const deckChip = document.createElement("span");
   deckChip.className = "pile-chip";
-  deckChip.textContent = `Deck: ${board.deckRemaining}`;
+  deckChip.textContent = `Deck ${board.deckRemaining}`;
   pilesZone.appendChild(deckChip);
   economy.appendChild(pilesZone);
 
@@ -802,21 +866,27 @@ function renderTurnStrip(): void {
     const btn = document.createElement("button");
     btn.type = "button";
     const isActive = idx === activeTurnIndex;
+    const activeName = currentBoardcast.players[turn.activePlayer] || turn.activePlayer.toUpperCase();
     btn.className = `turn-chip side-${turn.activePlayer}${isActive ? " is-active" : ""}`;
+    btn.title = `Turn ${turn.turnNumber} · ${activeName} · ${formatTime(turn.tStartSec)} (${turn.events.length} events)`;
     if (isActive) {
       btn.setAttribute("aria-current", "step");
     }
 
-    const top = document.createElement("span");
-    top.className = "turn-chip-top";
-    const activeName = currentBoardcast.players[turn.activePlayer] || turn.activePlayer.toUpperCase();
-    top.textContent = `T${turn.turnNumber} · ${activeName}`;
-    btn.appendChild(top);
+    const dot = document.createElement("span");
+    dot.className = `turn-dot side-${turn.activePlayer}`;
+    dot.setAttribute("aria-hidden", "true");
+    btn.appendChild(dot);
 
-    const sub = document.createElement("span");
-    sub.className = "turn-chip-sub";
-    sub.textContent = `${formatTime(turn.tStartSec)} · ${turn.events.length} ev`;
-    btn.appendChild(sub);
+    const num = document.createElement("span");
+    num.className = "turn-chip-num";
+    num.textContent = `T${turn.turnNumber}`;
+    btn.appendChild(num);
+
+    const time = document.createElement("span");
+    time.className = "turn-chip-time";
+    time.textContent = formatTime(turn.tStartSec);
+    btn.appendChild(time);
 
     btn.addEventListener("click", () => {
       selectTurn(idx, { seekVideo: true, scrollChip: true, announceTurn: true });
@@ -827,13 +897,24 @@ function renderTurnStrip(): void {
   }
 }
 
+function renderTimePill(timeOfDay: "day" | "night"): void {
+  clearEl(boardTimePill);
+  boardTimePill.className = `meta-chip ${timeOfDay === "night" ? "meta-night" : "meta-day"}`;
+  boardTimePill.appendChild(createSvgIcon(timeOfDay === "night" ? "moon" : "sun"));
+  const txt = document.createElement("span");
+  txt.textContent = timeOfDay === "night" ? "Night" : "Day";
+  boardTimePill.appendChild(txt);
+}
+
 function renderActiveTurn(): void {
   if (!currentBoardcast || currentBoardcast.turns.length === 0) {
     forkTurnMetaEl.textContent = "—";
-    setLinkState(forkP1Link, null, "Fork Turn as P1 → Play vs Bot ↗");
-    setLinkState(forkP2Link, null, "Fork Turn as P2 → Play vs Bot ↗");
+    setLinkState(forkP1Link, null, "Fork turn as P1", true);
+    setLinkState(forkP2Link, null, "Fork as P2", true);
     copyForkBtn.disabled = true;
+    boardTurnPill.className = "meta-chip";
     boardTurnPill.textContent = "Turn —";
+    renderTimePill("day");
     clearEl(topSideBoardEl);
     clearEl(bottomSideBoardEl);
     dividerLabelEl.textContent = "No turns in this Boardcast replay";
@@ -844,22 +925,21 @@ function renderActiveTurn(): void {
   const turn = turns[activeTurnIndex]!;
   const p1Name = currentBoardcast.players.p1 || turn.p1.label;
   const p2Name = currentBoardcast.players.p2 || turn.p2.label;
+  const activeName = turn.activePlayer === "p1" ? p1Name : p2Name;
 
-  turnReadoutEl.textContent = `Turn ${turn.turnNumber} of ${turns.length} · ${formatTime(turn.tStartSec)}–${formatTime(turn.tEndSec)}`;
-  boardTurnPill.className = `pill pill-${turn.activePlayer}`;
-  boardTurnPill.textContent = `Turn ${turn.turnNumber} · ${
-    turn.activePlayer === "p1" ? p1Name : p2Name
-  } active`;
+  turnReadoutEl.textContent =
+    `Turn ${turn.turnNumber} of ${turns.length} · ${activeName} · ${formatTime(turn.tStartSec)}–${formatTime(turn.tEndSec)}`;
 
-  boardTimePill.className = `pill ${turn.timeOfDay === "night" ? "pill-night" : "pill-day"}`;
-  boardTimePill.textContent = turn.timeOfDay === "night" ? "☾ Night" : "☀ Day";
+  boardTurnPill.className = `meta-chip meta-${turn.activePlayer}`;
+  boardTurnPill.textContent = `Turn ${turn.turnNumber} · ${activeName}`;
+  renderTimePill(turn.timeOfDay);
 
-  // Fork bar
+  // Fork bar (single crisp primary CTA + quiet secondary CTA + copy)
   forkTurnMetaEl.textContent = `Turn ${turn.turnNumber} · ${formatTime(turn.snapshotSec ?? turn.tStartSec)}`;
-  setLinkState(forkP1Link, turn.forkP1Url, `Fork Turn ${turn.turnNumber} as ${p1Name} → Play vs Bot ↗`);
-  setLinkState(forkP2Link, turn.forkP2Url, `Fork Turn ${turn.turnNumber} as ${p2Name} → Play vs Bot ↗`);
+  setLinkState(forkP1Link, turn.forkP1Url, `Fork T${turn.turnNumber} as ${p1Name}`, true);
+  setLinkState(forkP2Link, turn.forkP2Url, `As ${p2Name}`, true);
   copyForkBtn.disabled = false;
-  copyForkBtn.textContent = perspectiveFlipped ? "Copy P2 Fork Code" : "Copy P1 Fork Code";
+  copyForkBtn.textContent = perspectiveFlipped ? "Copy P2 code" : "Copy P1 code";
 
   // Digital Mirror Board (respect perspective flip)
   const topKey: PalworldPlayerSide = perspectiveFlipped ? "p1" : "p2";
@@ -867,9 +947,9 @@ function renderActiveTurn(): void {
   renderSideBoard(topSideBoardEl, topKey, turn[topKey], turn.activePlayer === topKey, "Opponent");
   renderSideBoard(bottomSideBoardEl, bottomKey, turn[bottomKey], turn.activePlayer === bottomKey, "You");
 
-  dividerLabelEl.textContent = `Turn ${turn.turnNumber} · ${
-    turn.activePlayer === "p1" ? p1Name : p2Name
-  } to act · ${turn.events.length} action${turn.events.length === 1 ? "" : "s"}`;
+  dividerLabelEl.textContent = `Turn ${turn.turnNumber} · ${activeName} to act · ${turn.events.length} action${
+    turn.events.length === 1 ? "" : "s"
+  }`;
 
   // Auto-populate Spotlight with first visible card if nothing pinned yet
   if (!pinnedCardId && !selectedCardId) {
@@ -995,11 +1075,11 @@ function renderInferredDeckPanel(): void {
     deckSummaryEl.textContent = "0 main · 0 soul";
     const li = document.createElement("li");
     li.className = "empty-note";
-    li.textContent = "Inferred decklists will appear here once a Boardcast replay is loaded.";
+    li.textContent = "Inferred decklists appear here once a Boardcast replay is loaded.";
     deckListEl.appendChild(li);
     copyDeckBtn.disabled = true;
     copyPwcBtn.disabled = true;
-    setLinkState(openDeckLink, null, "Open Deck Builder ↗");
+    setLinkState(openDeckLink, null, "Open deck builder", true);
     return;
   }
 
@@ -1020,7 +1100,25 @@ function renderInferredDeckPanel(): void {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "deck-item-btn";
-      btn.textContent = `${entry.count}x ${entry.name} (${entry.cardId})`;
+
+      const mainWrap = document.createElement("span");
+      mainWrap.className = "deck-item-main";
+      const idSpan = document.createElement("span");
+      idSpan.className = "deck-item-id";
+      idSpan.textContent = entry.cardId;
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "deck-item-name";
+      nameSpan.textContent = entry.name;
+      mainWrap.appendChild(idSpan);
+      mainWrap.appendChild(nameSpan);
+
+      const qtySpan = document.createElement("span");
+      qtySpan.className = "deck-item-qty";
+      qtySpan.textContent = `${entry.count}×`;
+
+      btn.appendChild(mainWrap);
+      btn.appendChild(qtySpan);
+
       btn.addEventListener("mouseenter", () => previewCard(entry.cardId, entry.name));
       btn.addEventListener("focus", () => previewCard(entry.cardId, entry.name));
       btn.addEventListener("click", () => inspectCard(entry.cardId, entry.name));
@@ -1031,7 +1129,7 @@ function renderInferredDeckPanel(): void {
 
   copyDeckBtn.disabled = !deck.textList;
   copyPwcBtn.disabled = !deck.pwcCode;
-  setLinkState(openDeckLink, deck.palworldCenterImportUrl, "Open Deck Builder ↗");
+  setLinkState(openDeckLink, deck.palworldCenterImportUrl, "Open deck builder", true);
 }
 
 function selectTurn(
@@ -1089,8 +1187,8 @@ function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): v
     matchEventEl.hidden = true;
   }
 
-  deckTabP1.textContent = doc.players.p1 || "P1";
-  deckTabP2.textContent = doc.players.p2 || "P2";
+  deckTabP1.textContent = "P1";
+  deckTabP2.textContent = "P2";
 
   const initialIdx =
     Number.isInteger(initialTurnParam) && initialTurnParam >= 1
@@ -1187,7 +1285,7 @@ window.addEventListener("drop", (ev) => {
 flipBtn.addEventListener("click", () => {
   perspectiveFlipped = !perspectiveFlipped;
   flipBtn.setAttribute("aria-pressed", String(perspectiveFlipped));
-  flipBtn.textContent = perspectiveFlipped ? "Perspective: P2 Bottom" : "Perspective: P1 Bottom";
+  flipBtnLabel.textContent = perspectiveFlipped ? "View: P2 bottom" : "View: P1 bottom";
   renderActiveTurn();
   announce(perspectiveFlipped ? "Flipped board to Player 2 perspective" : "Flipped board to Player 1 perspective");
 });
@@ -1196,7 +1294,7 @@ syncBtn.addEventListener("click", () => {
   autoFollow = !autoFollow;
   syncBtn.setAttribute("aria-pressed", String(autoFollow));
   syncBtn.classList.toggle("is-active", autoFollow);
-  syncBtn.textContent = autoFollow ? "Auto-Follow: ON" : "Auto-Follow: OFF";
+  syncBtn.textContent = autoFollow ? "Auto-follow on" : "Auto-follow off";
 });
 
 prevTurnBtn.addEventListener("click", () => {
@@ -1231,19 +1329,19 @@ copyForkBtn.addEventListener("click", () => {
   const turn = currentBoardcast?.turns[activeTurnIndex];
   if (!turn) return;
   const code = perspectiveFlipped ? turn.forkP2Code : turn.forkP1Code;
-  void copyWithFeedback(copyForkBtn, code, "Copied PWCF. Code!");
+  void copyWithFeedback(copyForkBtn, code, "Copied code");
 });
 
 copyDeckBtn.addEventListener("click", () => {
   const text = currentBoardcast?.inferredDecks[activeDeckSide].textList;
   if (!text) return;
-  void copyWithFeedback(copyDeckBtn, text, "Copied Decklist!");
+  void copyWithFeedback(copyDeckBtn, text, "Copied list");
 });
 
 copyPwcBtn.addEventListener("click", () => {
   const code = currentBoardcast?.inferredDecks[activeDeckSide].pwcCode;
   if (!code) return;
-  void copyWithFeedback(copyPwcBtn, code, "Copied PWC. Code!");
+  void copyWithFeedback(copyPwcBtn, code, "Copied PWC code");
 });
 
 for (const link of [forkP1Link, forkP2Link, openDeckLink]) {
@@ -1275,6 +1373,9 @@ window.addEventListener("keydown", (ev) => {
     selectTurn(activeTurnIndex + 1, { seekVideo: true, scrollChip: true, announceTurn: true });
   }
 });
+
+// Initialize default time pill icon on boot
+renderTimePill("day");
 
 // Boot: load `?data=` if given, else probe `/boardcast-data.json` from `serve.mjs --boardcast`.
 if (initialDataUrl && isSafeMediaUrl(initialDataUrl)) {

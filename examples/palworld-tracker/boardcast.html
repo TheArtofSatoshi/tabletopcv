@@ -5,6 +5,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Palworld Boardcast · Synchronized VOD Replay &amp; Fork-to-Play</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap"
+    crossorigin="anonymous"
+  />
   <link rel="stylesheet" href="/boardcast.css" />
   <script type="module" src="/boardcast.js"></script>
 </head>
@@ -14,31 +21,73 @@
   <div class="app">
     <header class="topbar">
       <div class="brand-group">
-        <span class="brand-mark">PALWORLD BOARDCAST</span>
+        <span class="brand-mark">
+          <svg class="ui-icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="12" height="16" rx="2"></rect>
+            <path d="M9 4h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-2"></path>
+          </svg>
+          <span>Palworld Boardcast</span>
+        </span>
+        <span class="topbar-sep" aria-hidden="true">/</span>
         <h1 id="match-title" class="match-title" tabindex="-1">Palworld TCG Replay</h1>
-        <span id="match-event" class="pill pill-event" hidden></span>
+        <span id="match-event" class="meta-chip" hidden></span>
       </div>
+
       <div class="toolbar">
-        <span id="status-badge" class="pill pill-idle">Ready</span>
+        <span id="status-badge" class="status-text status-idle">Ready</span>
         <div class="file-btn-wrap">
           <input id="boardcast-file" type="file" accept="application/json,.json" class="visually-hidden" />
-          <label for="boardcast-file" class="btn btn-file">Load boardcast.json</label>
+          <label for="boardcast-file" class="btn btn-file">
+            <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="17 8 12 3 7 8"></polyline>
+              <line x1="12" y1="3" x2="12" y2="15"></line>
+            </svg>
+            <span>Load JSON</span>
+          </label>
         </div>
-        <button id="flip-btn" type="button" class="btn" aria-pressed="false">Perspective: P1 Bottom</button>
-        <a href="/" class="btn btn-link">← Live Tracker</a>
+        <button id="flip-btn" type="button" class="btn" aria-pressed="false">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <polyline points="17 1 21 5 17 9"></polyline>
+            <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+            <polyline points="7 23 3 19 7 15"></polyline>
+            <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+          </svg>
+          <span id="flip-btn-label">View: P1 bottom</span>
+        </button>
+        <a href="/" class="btn btn-ghost">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="19" y1="12" x2="5" y2="12"></line>
+            <polyline points="12 19 5 12 12 5"></polyline>
+          </svg>
+          <span>Live tracker</span>
+        </a>
       </div>
     </header>
 
     <nav class="turn-scrubber" aria-label="Turn scrubber">
       <div class="scrubber-head">
         <div class="scrubber-lead">
-          <span class="scrubber-tagline">FLIP TO ANY TURN. THE STREAM FOLLOWS.</span>
+          <span class="scrubber-tagline">Flip to any turn — the stream follows</span>
           <span id="turn-readout" class="turn-readout">No replay loaded</span>
         </div>
         <div class="scrubber-controls">
-          <button id="prev-turn-btn" type="button" class="btn" disabled>← Prev</button>
-          <button id="next-turn-btn" type="button" class="btn" disabled>Next →</button>
-          <span class="kbd-hint" aria-hidden="true">Keys: ← / →</span>
+          <button id="prev-turn-btn" type="button" class="btn btn-sm" disabled>
+            <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+            <span>Prev</span>
+          </button>
+          <button id="next-turn-btn" type="button" class="btn btn-sm" disabled>
+            <span>Next</span>
+            <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <polyline points="9 18 15 12 9 6"></polyline>
+            </svg>
+          </button>
+          <span class="kbd-group" aria-hidden="true">
+            <kbd class="kbd">←</kbd>
+            <kbd class="kbd">→</kbd>
+          </span>
         </div>
       </div>
       <ol id="turn-strip" class="turn-strip" role="list"></ol>
@@ -48,11 +97,13 @@
       <div class="split-stage">
         <section class="panel stream-panel">
           <div class="panel-head">
-            <h2>Synchronized Stream</h2>
+            <div class="panel-title-group">
+              <h2>Synchronized stream</h2>
+              <span id="source-badge" class="meta-chip">No source</span>
+            </div>
             <div class="stream-head-meta">
-              <span id="source-badge" class="pill pill-idle">No Source</span>
-              <span id="stream-clock" class="mono-tag">00:00</span>
-              <button id="sync-btn" type="button" class="mini-btn is-active" aria-pressed="true">Auto-Follow: ON</button>
+              <span id="stream-clock" class="mono-meta">00:00</span>
+              <button id="sync-btn" type="button" class="mini-btn is-active" aria-pressed="true">Auto-follow on</button>
             </div>
           </div>
 
@@ -74,7 +125,7 @@
               <div class="placeholder-actions">
                 <div class="file-btn-wrap">
                   <input id="local-video-input" type="file" accept="video/*" class="visually-hidden" />
-                  <label for="local-video-input" class="mini-btn btn-file">Attach Local Video (MP4 / WebM)</label>
+                  <label for="local-video-input" class="btn btn-sm btn-file">Attach local video</label>
                 </div>
               </div>
             </div>
@@ -82,35 +133,37 @@
 
           <div class="fork-bar">
             <div class="fork-bar-head">
-              <h3>Fork This Turn → Play vs Bot</h3>
-              <span id="fork-turn-meta" class="mono-tag">—</span>
+              <h3>Fork this turn and play vs bot</h3>
+              <div class="fork-head-meta">
+                <span id="fork-turn-meta" class="mono-meta">—</span>
+                <button id="copy-fork-btn" type="button" class="mini-btn" disabled>Copy fork code</button>
+              </div>
             </div>
             <div class="fork-actions">
               <a
                 id="fork-p1-link"
-                class="btn btn-fork-p1 is-disabled"
+                class="btn btn-primary is-disabled"
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-disabled="true"
-              >Fork Turn as P1 → Play vs Bot ↗</a>
+              >Fork turn as P1</a>
               <a
                 id="fork-p2-link"
-                class="btn btn-fork-p2 is-disabled"
+                class="btn btn-secondary is-disabled"
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-disabled="true"
-              >Fork Turn as P2 → Play vs Bot ↗</a>
-              <button id="copy-fork-btn" type="button" class="btn" disabled>Copy P1 Fork Code</button>
+              >Fork as P2</a>
             </div>
           </div>
         </section>
 
         <section class="panel mirror-panel">
           <div class="panel-head">
-            <h2>Digital Mirror Board</h2>
+            <h2>Digital mirror board</h2>
             <div class="board-status-pills">
-              <span id="board-turn-pill" class="pill pill-idle">Turn —</span>
-              <span id="board-time-pill" class="pill pill-day">☀ Day</span>
+              <span id="board-turn-pill" class="meta-chip">Turn —</span>
+              <span id="board-time-pill" class="meta-chip meta-day">Day</span>
             </div>
           </div>
           <div id="mirror-board" class="mirror-board">
@@ -126,33 +179,33 @@
       <div class="drawer-grid">
         <section class="panel events-panel">
           <div class="panel-head">
-            <h2>Turn Action &amp; Effect Log</h2>
+            <h2>Turn play-by-play</h2>
             <div class="panel-controls">
               <div class="seg-group" role="group" aria-label="Event log scope">
-                <button id="events-scope-turn" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">This Turn</button>
-                <button id="events-scope-all" type="button" class="mini-btn tab-btn" aria-pressed="false">All Turns</button>
+                <button id="events-scope-turn" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">This turn</button>
+                <button id="events-scope-all" type="button" class="mini-btn tab-btn" aria-pressed="false">All turns</button>
               </div>
-              <span id="event-count" class="mono-tag">0 events</span>
+              <span id="event-count" class="mono-meta">0 events</span>
             </div>
           </div>
           <ul id="event-log" class="event-log" role="list">
-            <li class="empty-note">Select a turn to inspect play-by-play actions and triggered card effects.</li>
+            <li class="empty-note">Select a turn to inspect play-by-play actions and card effects.</li>
           </ul>
         </section>
 
         <aside class="panel spotlight-panel">
           <div class="panel-head">
-            <h2>Card Inspector</h2>
-            <span id="spotlight-id" class="mono-tag">—</span>
+            <h2>Card inspector</h2>
+            <span id="spotlight-id" class="mono-meta">—</span>
           </div>
           <div id="spotlight-body" class="spotlight-body">
-            <p class="empty-note">Click or hover any card on the Digital Mirror Board or event log to inspect art, stats, and rules.</p>
+            <p class="empty-note">Click or hover any card on the mirror board or event log to inspect art, stats, and rules.</p>
           </div>
         </aside>
 
         <section class="panel decks-panel">
           <div class="panel-head">
-            <h2>Inferred Decklists</h2>
+            <h2>Inferred decklists</h2>
             <div class="seg-group" role="group" aria-label="Inferred deck player">
               <button id="deck-tab-p1" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">P1</button>
               <button id="deck-tab-p2" type="button" class="mini-btn tab-btn" aria-pressed="false">P2</button>
@@ -160,21 +213,21 @@
           </div>
           <div class="deck-meta-row">
             <span id="deck-player-name" class="deck-player-name">Player 1</span>
-            <span id="deck-summary" class="mono-tag">0 main · 0 soul</span>
+            <span id="deck-summary" class="mono-meta">0 main · 0 soul</span>
           </div>
           <ul id="deck-list" class="deck-list" role="list">
-            <li class="empty-note">Inferred decklists will appear here once a Boardcast replay is loaded.</li>
+            <li class="empty-note">Inferred decklists appear here once a Boardcast replay is loaded.</li>
           </ul>
           <div class="deck-actions">
-            <button id="copy-deck-btn" type="button" class="mini-btn" disabled>Copy List</button>
-            <button id="copy-pwc-btn" type="button" class="mini-btn" disabled>Copy PWC Code</button>
+            <button id="copy-deck-btn" type="button" class="mini-btn" disabled>Copy list</button>
+            <button id="copy-pwc-btn" type="button" class="mini-btn" disabled>Copy PWC code</button>
             <a
               id="open-deck-link"
               class="mini-btn mini-link is-disabled"
               target="_blank"
               rel="noopener noreferrer"
               aria-disabled="true"
-            >Open Deck Builder ↗</a>
+            >Open deck builder</a>
           </div>
         </section>
       </div>

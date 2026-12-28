@@ -76,8 +76,13 @@ let activeInferredSide: PalworldPlayerSide = "p1";
 let copyFeedbackTimer: number | null = null;
 
 function setStatus(kind: "idle" | "ready" | "error", text: string): void {
-  statusBadge.className = `pill pill-${kind}`;
+  statusBadge.className = `status-text status-${kind}`;
   statusBadge.textContent = text;
+}
+
+function formatCardKind(kind: string): string {
+  if (!kind) return "Card";
+  return kind.charAt(0).toUpperCase() + kind.slice(1).toLowerCase();
 }
 
 function clearEl(el: HTMLElement): void {
@@ -138,14 +143,14 @@ function renderSpotlight(card: PalworldCatalogCardMeta | null): void {
     span.textContent = txt;
     pills.appendChild(span);
   };
-  addPill(card.kind.toUpperCase());
+  addPill(formatCardKind(card.kind));
   if (card.color) addPill(card.color);
-  if (card.cost !== null && card.cost !== undefined) addPill(`◇ ${card.cost}`);
-  if (card.power !== null && card.power !== undefined) addPill(`PWR ${card.power}`);
-  if (card.durability !== null && card.durability !== undefined) addPill(`DUR ${card.durability}`);
-  if (card.strike !== null && card.strike !== undefined) addPill(`STR ${card.strike}`);
-  if (card.lucky) addPill("☆ Lucky");
-  if (card.quick) addPill("⚡ Quick");
+  if (card.cost !== null && card.cost !== undefined) addPill(`Cost ${card.cost}`);
+  if (card.power !== null && card.power !== undefined) addPill(`Power ${card.power}`);
+  if (card.durability !== null && card.durability !== undefined) addPill(`Durability ${card.durability}`);
+  if (card.strike !== null && card.strike !== undefined) addPill(`Strike ${card.strike}`);
+  if (card.lucky) addPill("Lucky");
+  if (card.quick) addPill("Quick");
   for (const el of card.elements ?? []) addPill(el);
   for (const wk of card.workSuitability ?? []) addPill(wk);
   spotlightBody.appendChild(pills);
@@ -163,7 +168,7 @@ function renderSpotlight(card: PalworldCatalogCardMeta | null): void {
     link.href = card.palworldCenterUrl;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.textContent = "Open on PalworldCenter.com ↗";
+    link.textContent = "Open on PalworldCenter.com";
     spotlightBody.appendChild(link);
   }
 }
@@ -237,13 +242,13 @@ function renderInferredDeck(snap: PalworldMatchSnapshot | null): void {
 
 function renderSnapshot(snap: PalworldMatchSnapshot): void {
   lastSnapshot = snap;
-  byId("p1-souls").textContent = `${snap.p1.souls.standing} ready / ${snap.p1.souls.rested} rest`;
+  byId("p1-souls").textContent = `${snap.p1.souls.standing} ready · ${snap.p1.souls.rested} rest`;
   byId("p1-pals").textContent = `${snap.p1.palLimitUsed} / 5`;
   byId("p1-strike").textContent = String(snap.p1.standingStrike);
   byId("p1-structs").textContent = String(snap.p1.structures.length);
   byId("p1-deck").textContent = String(snap.p1.deckRemaining);
 
-  byId("p2-souls").textContent = `${snap.p2.souls.standing} ready / ${snap.p2.souls.rested} rest`;
+  byId("p2-souls").textContent = `${snap.p2.souls.standing} ready · ${snap.p2.souls.rested} rest`;
   byId("p2-pals").textContent = `${snap.p2.palLimitUsed} / 5`;
   byId("p2-strike").textContent = String(snap.p2.standingStrike);
   byId("p2-structs").textContent = String(snap.p2.structures.length);
@@ -312,7 +317,7 @@ function drawOverlay(snap: PalworldMatchSnapshot, sourceWidth: number, sourceHei
     ...snap.p2.souls.tracks,
   ];
   for (const t of allTracks) {
-    ctx.strokeStyle = t.side === "p1" ? "#38bdf8" : "#f87171";
+    ctx.strokeStyle = t.side === "p1" ? "#60a5fa" : "#e57373";
     ctx.lineWidth = t.orientation === "rest" ? 2 : 2.5;
     ctx.setLineDash(t.orientation === "rest" ? [5, 3] : []);
 
@@ -339,12 +344,12 @@ function drawOverlay(snap: PalworldMatchSnapshot, sourceWidth: number, sourceHei
     ctx.setLineDash([]);
 
     const label = t.kind === "soul" ? (t.orientation === "rest" ? "Soul (Rest)" : "Soul") : t.name;
-    ctx.font = "600 11px Inter, system-ui, sans-serif";
-    const tw = ctx.measureText(label).width + 10;
-    ctx.fillStyle = "rgba(11, 14, 20, 0.85)";
-    ctx.fillRect(labelX, Math.max(0, labelY - 18), tw, 17);
-    ctx.fillStyle = "#f1f5f9";
-    ctx.fillText(label, labelX + 5, Math.max(12, labelY - 5));
+    ctx.font = "500 12px Geist, -apple-system, sans-serif";
+    const tw = ctx.measureText(label).width + 12;
+    ctx.fillStyle = "rgba(12, 13, 15, 0.88)";
+    ctx.fillRect(labelX, Math.max(0, labelY - 20), tw, 18);
+    ctx.fillStyle = "#f5f2eb";
+    ctx.fillText(label, labelX + 6, Math.max(13, labelY - 6));
   }
 }
 
@@ -507,10 +512,10 @@ async function copyInferredDeckList(): Promise<void> {
   if (!deck || !deck.textList) return;
   try {
     await navigator.clipboard.writeText(deck.textList);
-    copyDeckBtn.textContent = "Copied!";
+    copyDeckBtn.textContent = "Copied";
     if (copyFeedbackTimer !== null) window.clearTimeout(copyFeedbackTimer);
     copyFeedbackTimer = window.setTimeout(() => {
-      copyDeckBtn.textContent = "Copy List";
+      copyDeckBtn.textContent = "Copy list";
       copyFeedbackTimer = null;
     }, 1500);
   } catch (err) {
