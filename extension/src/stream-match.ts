@@ -15,6 +15,7 @@ export type WatchSite = "youtube" | "twitch";
 
 export interface MatchablePack {
   readonly packKey: string;
+  readonly packId?: string;
   readonly displayName: string;
   readonly enabled: boolean;
   readonly twitchCategories: readonly string[];

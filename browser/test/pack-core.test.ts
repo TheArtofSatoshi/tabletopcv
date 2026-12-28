@@ -253,6 +253,7 @@ describe("@tabletopcv/core npm package", () => {
       ["examples/web-hover/main.ts", "starter-web-hover.ts"],
       ["examples/broadcast-scanner/scanner.ts", "starter-broadcast-scanner.ts"],
       ["examples/vod-timeline/timeline.ts", "starter-vod-timeline.ts"],
+      ["examples/palworld-tracker/deck-export.ts", "palworld-tracker/deck-export.ts"],
       ["examples/palworld-tracker/zones.ts", "palworld-tracker/zones.ts"],
       ["examples/palworld-tracker/match-tracker.ts", "palworld-tracker/match-tracker.ts"],
       ["examples/palworld-tracker/vod-timeline.ts", "palworld-tracker/vod-timeline.ts"],

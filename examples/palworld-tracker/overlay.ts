@@ -9,7 +9,11 @@ import {
   type PalworldLiveHandle,
   type PalworldMatchSnapshot,
 } from "./match-tracker.js";
-import { parsePalworldDecklist, type PalworldCatalogCardMeta } from "./zones.js";
+import {
+  parsePalworldDecklist,
+  type PalworldCatalogCardMeta,
+  type PalworldPlayerSide,
+} from "./zones.js";
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -33,6 +37,14 @@ const decklistInput = byId<HTMLTextAreaElement>("decklist-input");
 const applyDeckBtn = byId<HTMLButtonElement>("apply-deck-btn");
 const eventCountEl = byId<HTMLElement>("event-count");
 const eventListEl = byId<HTMLElement>("event-list");
+const inferredTabP1 = byId<HTMLButtonElement>("inferred-tab-p1");
+const inferredTabP2 = byId<HTMLButtonElement>("inferred-tab-p2");
+const inferredDeckToggle = byId<HTMLButtonElement>("inferred-deck-toggle");
+const inferredDeckBody = byId<HTMLElement>("inferred-deck-body");
+const inferredDeckSummary = byId<HTMLElement>("inferred-deck-summary");
+const inferredDeckListEl = byId<HTMLElement>("inferred-deck-list");
+const copyDeckBtn = byId<HTMLButtonElement>("copy-deck-btn");
+const openPwcLink = byId<HTMLAnchorElement>("open-pwc-link");
 const p1NameInput = byId<HTMLInputElement>("p1-name");
 const p2NameInput = byId<HTMLInputElement>("p2-name");
 
@@ -53,7 +65,10 @@ let analysisCanvas: HTMLCanvasElement | null = null;
 let analysisCtx: CanvasRenderingContext2D | null = null;
 let loopTimer: number | null = null;
 let busy = false;
+let pendingSeekStep = false;
 let lastDisplayedCardId: string | null = null;
+let activeInferredSide: PalworldPlayerSide = "p1";
+let copyFeedbackTimer: number | null = null;
 
 function setStatus(kind: "idle" | "ready" | "error", text: string): void {
   statusBadge.className = `pill pill-${kind}`;
@@ -140,6 +155,73 @@ function renderSpotlight(card: PalworldCatalogCardMeta | null): void {
   }
 }
 
+function pinCardInSpotlight(cardId: string, fallbackName?: string | null): void {
+  liveHandle?.tracker.pinFeaturedCard(cardId);
+  const cardMeta: PalworldCatalogCardMeta = liveHandle?.catalogMeta.get(cardId) ?? {
+    id: cardId,
+    name: fallbackName ?? cardId,
+    kind: cardId.toUpperCase().includes("SOUL") ? "soul" : "pal",
+  };
+  renderSpotlight(cardMeta);
+}
+
+function renderInferredDeck(snap: PalworldMatchSnapshot | null): void {
+  inferredTabP1.classList.toggle("is-active", activeInferredSide === "p1");
+  inferredTabP1.setAttribute("aria-pressed", String(activeInferredSide === "p1"));
+  inferredTabP2.classList.toggle("is-active", activeInferredSide === "p2");
+  inferredTabP2.setAttribute("aria-pressed", String(activeInferredSide === "p2"));
+
+  clearEl(inferredDeckListEl);
+  if (!snap) {
+    inferredDeckSummary.textContent = "0 main · 0 soul";
+    const empty = document.createElement("li");
+    empty.className = "empty-note";
+    empty.textContent = "Cards detected on the table will populate each player's inferred decklist.";
+    inferredDeckListEl.appendChild(empty);
+    copyDeckBtn.disabled = true;
+    openPwcLink.removeAttribute("href");
+    openPwcLink.setAttribute("aria-disabled", "true");
+    openPwcLink.classList.add("is-disabled");
+    return;
+  }
+
+  const player = snap[activeInferredSide];
+  const deck = player.inferredDeck;
+  inferredDeckSummary.textContent = `${deck.totalMainCopies} main · ${deck.totalSoulCopies} soul`;
+
+  const entries = [...deck.main, ...deck.soul];
+  if (entries.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "empty-note";
+    empty.textContent = `No cards detected for ${player.label} yet.`;
+    inferredDeckListEl.appendChild(empty);
+  } else {
+    for (const entry of entries) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "inferred-deck-item";
+      btn.textContent = `${entry.count}x ${entry.name} (${entry.cardId})`;
+      btn.addEventListener("click", () => {
+        pinCardInSpotlight(entry.cardId, entry.name);
+      });
+      li.appendChild(btn);
+      inferredDeckListEl.appendChild(li);
+    }
+  }
+
+  copyDeckBtn.disabled = deck.textList.length === 0;
+  if (deck.palworldCenterImportUrl && /^https?:\/\//i.test(deck.palworldCenterImportUrl)) {
+    openPwcLink.href = deck.palworldCenterImportUrl;
+    openPwcLink.removeAttribute("aria-disabled");
+    openPwcLink.classList.remove("is-disabled");
+  } else {
+    openPwcLink.removeAttribute("href");
+    openPwcLink.setAttribute("aria-disabled", "true");
+    openPwcLink.classList.add("is-disabled");
+  }
+}
+
 function renderSnapshot(snap: PalworldMatchSnapshot): void {
   lastSnapshot = snap;
   byId("p1-souls").textContent = `${snap.p1.souls.standing} ready / ${snap.p1.souls.rested} rest`;
@@ -157,19 +239,33 @@ function renderSnapshot(snap: PalworldMatchSnapshot): void {
   if (snap.featuredCard) {
     renderSpotlight(snap.featuredCard);
   }
+  renderInferredDeck(snap);
 
   eventCountEl.textContent = `${snap.recentEvents.length} events`;
   clearEl(eventListEl);
   for (const ev of [...snap.recentEvents].reverse().slice(0, 40)) {
     const li = document.createElement("li");
-    li.className = "event-item";
+    li.className = "event-row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "event-item";
     const ts = document.createElement("span");
     ts.className = "event-time";
     ts.textContent = formatTime(ev.tSec);
     const txt = document.createElement("span");
+    txt.className = "event-summary";
     txt.textContent = ev.summary;
-    li.appendChild(ts);
-    li.appendChild(txt);
+    btn.appendChild(ts);
+    btn.appendChild(txt);
+    btn.addEventListener("click", () => {
+      if (!videoEl.hidden && Number.isFinite(videoEl.duration)) {
+        videoEl.currentTime = Math.max(0, Math.min(videoEl.duration, ev.tSec));
+      }
+      if (ev.cardId) {
+        pinCardInSpotlight(ev.cardId, ev.cardName);
+      }
+    });
+    li.appendChild(btn);
     eventListEl.appendChild(li);
   }
 }
@@ -196,28 +292,48 @@ function drawOverlay(snap: PalworldMatchSnapshot, sourceWidth: number, sourceHei
     ...snap.p2.souls.tracks,
   ];
   for (const t of allTracks) {
-    const x = t.box[0] * sx;
-    const y = t.box[1] * sy;
-    const w = t.box[2] * sx;
-    const h = t.box[3] * sy;
     ctx.strokeStyle = t.side === "p1" ? "#38bdf8" : "#f87171";
     ctx.lineWidth = t.orientation === "rest" ? 2 : 2.5;
     ctx.setLineDash(t.orientation === "rest" ? [5, 3] : []);
-    ctx.strokeRect(x, y, w, h);
+
+    let labelX = t.box[0] * sx;
+    let labelY = t.box[1] * sy;
+    if (t.quad) {
+      const q = t.quad;
+      ctx.beginPath();
+      ctx.moveTo(q[0][0] * sx, q[0][1] * sy);
+      ctx.lineTo(q[1][0] * sx, q[1][1] * sy);
+      ctx.lineTo(q[2][0] * sx, q[2][1] * sy);
+      ctx.lineTo(q[3][0] * sx, q[3][1] * sy);
+      ctx.closePath();
+      ctx.stroke();
+      labelX = Math.min(q[0][0], q[1][0], q[2][0], q[3][0]) * sx;
+      labelY = Math.min(q[0][1], q[1][1], q[2][1], q[3][1]) * sy;
+    } else {
+      const x = t.box[0] * sx;
+      const y = t.box[1] * sy;
+      const w = t.box[2] * sx;
+      const h = t.box[3] * sy;
+      ctx.strokeRect(x, y, w, h);
+    }
     ctx.setLineDash([]);
 
     const label = t.kind === "soul" ? (t.orientation === "rest" ? "Soul (Rest)" : "Soul") : t.name;
     ctx.font = "600 11px Inter, system-ui, sans-serif";
     const tw = ctx.measureText(label).width + 10;
     ctx.fillStyle = "rgba(11, 14, 20, 0.85)";
-    ctx.fillRect(x, Math.max(0, y - 18), tw, 17);
+    ctx.fillRect(labelX, Math.max(0, labelY - 18), tw, 17);
     ctx.fillStyle = "#f1f5f9";
-    ctx.fillText(label, x + 5, Math.max(12, y - 5));
+    ctx.fillText(label, labelX + 5, Math.max(12, labelY - 5));
   }
 }
 
-async function stepVideoFrame(): Promise<void> {
-  if (!liveHandle || busy || videoEl.hidden || videoEl.paused || videoEl.videoWidth === 0) return;
+async function stepVideoFrame(allowPaused = false): Promise<void> {
+  if (!liveHandle || videoEl.hidden || (!allowPaused && videoEl.paused) || videoEl.videoWidth === 0) return;
+  if (busy) {
+    if (allowPaused) pendingSeekStep = true;
+    return;
+  }
   busy = true;
   try {
     if (!analysisCanvas) {
@@ -234,6 +350,10 @@ async function stepVideoFrame(): Promise<void> {
     }
   } finally {
     busy = false;
+    if (pendingSeekStep) {
+      pendingSeekStep = false;
+      void stepVideoFrame(true);
+    }
   }
 }
 
@@ -293,7 +413,7 @@ async function init(): Promise<void> {
   }
 }
 
-cameraBtn.addEventListener("click", async () => {
+async function startCamera(): Promise<void> {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -307,6 +427,59 @@ cameraBtn.addEventListener("click", async () => {
     startVideoLoop();
   } catch (err) {
     setStatus("error", `Camera error: ${String(err)}`);
+  }
+}
+
+cameraBtn.addEventListener("click", () => {
+  void startCamera();
+});
+
+videoEl.addEventListener("seeked", () => {
+  if (videoEl.paused) {
+    void stepVideoFrame(true);
+  }
+});
+
+inferredTabP1.addEventListener("click", () => {
+  activeInferredSide = "p1";
+  renderInferredDeck(lastSnapshot);
+});
+
+inferredTabP2.addEventListener("click", () => {
+  activeInferredSide = "p2";
+  renderInferredDeck(lastSnapshot);
+});
+
+inferredDeckToggle.addEventListener("click", () => {
+  const nextHidden = !inferredDeckBody.hidden;
+  inferredDeckBody.hidden = nextHidden;
+  inferredDeckToggle.setAttribute("aria-expanded", String(!nextHidden));
+  inferredDeckToggle.textContent = nextHidden ? "Show" : "Hide";
+});
+
+async function copyInferredDeckList(): Promise<void> {
+  const deck = lastSnapshot?.[activeInferredSide].inferredDeck;
+  if (!deck || !deck.textList) return;
+  try {
+    await navigator.clipboard.writeText(deck.textList);
+    copyDeckBtn.textContent = "Copied!";
+    if (copyFeedbackTimer !== null) window.clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = window.setTimeout(() => {
+      copyDeckBtn.textContent = "Copy List";
+      copyFeedbackTimer = null;
+    }, 1500);
+  } catch (err) {
+    setStatus("error", `Clipboard error: ${String(err)}`);
+  }
+}
+
+copyDeckBtn.addEventListener("click", () => {
+  void copyInferredDeckList();
+});
+
+openPwcLink.addEventListener("click", (ev) => {
+  if (openPwcLink.getAttribute("aria-disabled") === "true" || !openPwcLink.getAttribute("href")) {
+    ev.preventDefault();
   }
 });
 

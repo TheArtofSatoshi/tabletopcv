@@ -33,10 +33,12 @@ class PalworldPackBuildResult:
     hosted_pack: BuiltPack | None = None
 
 
-# Calibrated on 24 synthetic Palworld tabletop scenes (180 scored faces, 1,165 bilingual EN+JP
-# bank rows): drops wrong-of-shown 8x (6.52% -> 0.82%, 0% on card backs) and prevents sideways
-# look=0 early exits on landscape Structure cards and false matches against the 81 Soul variants.
-PALWORLD_DEFAULT_TAU = 0.60
+# Calibrated jointly on 24 synthetic Palworld scenes (180 scored faces) and 40 frames (421 faces)
+# of real Palworld TCG YouTube gameplay (49VOLfzLulo & CwfKePkDAHA):
+# - Keeps synthetic global wrong-of-shown <= 1% (0.91%) and cuts +spatial wrong rate 2.6x (4.17% -> 1.63%)
+# - Eliminates real-footage dark-rectangle SOUL-000/ESOUL-000 false positives (3 -> 0)
+# - Prevents upside-down look=0 early exits (flipping 0.66 false positives to 0.85+ look=2 true positives)
+PALWORLD_DEFAULT_TAU = 0.68
 PALWORLD_DEFAULT_DELTA = 0.06
 
 
@@ -99,16 +101,36 @@ def build_palworld_pack(
     # 3. Build DINOv2-Small reference bank (or reuse existing vectors and refresh identity groups).
     bank_json_path = work / "bank.json"
     bank_groups_path = bank_json_path.with_suffix(".identity-groups.json")
+    reused_bank_ready = False
     if reuse_bank and bank_json_path.is_file():
         from cardvision.bank.build import identity_groups_document
         from cardvision.bank.documents import canonical_bytes, read_json, sha256_hex, write_document
         from cardvision.core.catalog import load_catalog
 
-        bank_bytes = bank_json_path.read_bytes()
+        catalog_obj = load_catalog(catalog_path)
         bank_doc = read_json(bank_json_path)
-        refreshed_groups = identity_groups_document(bank_doc, sha256_hex(bank_bytes), load_catalog(catalog_path))
-        write_document(bank_groups_path, canonical_bytes(refreshed_groups), overwrite=True)
-    else:
+        entries = list(bank_doc.get("entries") or [])
+        bank_card_ids = {entry["cardId"] for entry in entries}
+        catalog_ids = set(catalog_obj.ids())
+        if catalog_ids.issubset(bank_card_ids):
+            if bank_card_ids != catalog_ids:
+                filtered = [entry for entry in entries if entry["cardId"] in catalog_ids]
+                bank_doc = {
+                    **bank_doc,
+                    "locale": catalog_obj.locale,
+                    "cardCount": len({entry["cardId"] for entry in filtered}),
+                    "entryCount": len(filtered),
+                    "entries": filtered,
+                }
+                bank_bytes = canonical_bytes(bank_doc)
+                write_document(bank_json_path, bank_bytes, overwrite=True)
+            else:
+                bank_bytes = bank_json_path.read_bytes()
+            refreshed_groups = identity_groups_document(bank_doc, sha256_hex(bank_bytes), catalog_obj)
+            write_document(bank_groups_path, canonical_bytes(refreshed_groups), overwrite=True)
+            reused_bank_ready = True
+
+    if not reused_bank_ready:
         bank_argv = [
             "build-bank",
             "--catalog",

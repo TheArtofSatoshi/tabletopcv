@@ -71,7 +71,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="quad detector tier to pin in release.json (default: quad-s)",
     )
     bld.add_argument("--views", type=int, default=1, help="views per card for DINOv2 bank (default: 1 clean view)")
-    bld.add_argument("--tau", type=float, default=0.60, help="calibrated Palworld accept similarity threshold tau (default: 0.60)")
+    bld.add_argument("--tau", type=float, default=0.68, help="calibrated Palworld accept similarity threshold tau (default: 0.68)")
     bld.add_argument("--delta", type=float, default=0.06, help="calibrated Palworld accept margin threshold delta (default: 0.06)")
     bld.add_argument(
         "--reuse-bank",

@@ -2,7 +2,7 @@
 // Palworld Official Card Game tabletop zone layout, Standing/Rested orientation detection,
 // decklist parser, and BoardGraph spatial ZonePrior builder.
 
-import type { NormalizedRect } from "@tabletopcv/core";
+import type { NormalizedRect, Quad } from "@tabletopcv/core";
 import type { TrackSnapshot, ZonePrior } from "@tabletopcv/core/experimental";
 
 export type PalworldPlayerSide = "p1" | "p2";
@@ -111,15 +111,64 @@ export function classifyTableZone(
   return { side, zone: "base" };
 }
 
+function isValidQuad(quad: Quad | null | undefined): quad is Quad {
+  if (!quad || quad.length !== 4) return false;
+  for (let i = 0; i < 4; i += 1) {
+    const pt = quad[i];
+    if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return false;
+  }
+  return true;
+}
+
 /**
  * Determine whether a tracked Palworld card is Standing (`"stand"`) or Rested (`"rest"`).
- * Portrait cards (`pal`, `soul`, `gear`, `event`) are rested when laid horizontally (`w > h * 1.08`).
- * Landscape cards (`structure`) are upright horizontally and rested when turned vertically (`h > w * 1.08`).
+ * When a valid 4-corner `quad` is supplied, uses the quad's long-edge vector direction so tilted
+ * or perspective-skewed cards classify accurately: horizontal long-axis (`|dx| > |dy| * 1.15`) vs
+ * vertical (`|dy| > |dx| * 1.15`). Falls back to the axis-aligned `box` aspect ratio when `quad`
+ * is null, degenerate, or near a 45° diagonal.
+ * Portrait cards (`pal`, `soul`, `gear`, `event`) are rested when laid horizontally.
+ * Landscape cards (`structure`) are upright horizontally and rested when turned vertically.
  */
 export function classifyCardOrientation(
   box: readonly [number, number, number, number],
   kind: PalworldCardKind,
+  quad?: Quad | null,
 ): PalworldOrientation {
+  if (isValidQuad(quad)) {
+    const [p0, p1, p2, p3] = quad;
+    const dx01 = p1[0] - p0[0];
+    const dy01 = p1[1] - p0[1];
+    const dx32 = p2[0] - p3[0];
+    const dy32 = p2[1] - p3[1];
+    const edge01 = Math.hypot(dx01, dy01);
+    const edge23 = Math.hypot(dx32, dy32);
+
+    const dx12 = p2[0] - p1[0];
+    const dy12 = p2[1] - p1[1];
+    const dx03 = p3[0] - p0[0];
+    const dy03 = p3[1] - p0[1];
+    const edge12 = Math.hypot(dx12, dy12);
+    const edge30 = Math.hypot(dx03, dy03);
+
+    const spanA = edge01 + edge23;
+    const spanB = edge12 + edge30;
+    const maxSpan = Math.max(spanA, spanB);
+    const minSpan = Math.min(spanA, spanB);
+
+    if (maxSpan > 1e-3 && maxSpan > minSpan * 1.05) {
+      const longDx = spanA >= spanB ? 0.5 * (dx01 + dx32) : 0.5 * (dx12 + dx03);
+      const longDy = spanA >= spanB ? 0.5 * (dy01 + dy32) : 0.5 * (dy12 + dy03);
+      const absDx = Math.abs(longDx);
+      const absDy = Math.abs(longDy);
+      if (absDx > absDy * 1.15) {
+        return kind === "structure" ? "stand" : "rest";
+      }
+      if (absDy > absDx * 1.15) {
+        return kind === "structure" ? "rest" : "stand";
+      }
+    }
+  }
+
   const w = Math.max(1, box[2]);
   const h = Math.max(1, box[3]);
   const ratio = w / h;

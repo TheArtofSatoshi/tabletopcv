@@ -17,6 +17,28 @@ export const ALLOWED_EXTERNAL_ORIGINS: ReadonlySet<string> = new Set([
   "https://www.palworldcenter.com",
 ]);
 
+/** Official hosted Palworld TCG (EN+JP) Game Pack manifest URL (fetched via HTTPS CORS `*`). */
+export const PALWORLD_HOSTED_PACK_URL = "https://palworldcenter.com/packs/palworld/tabletopcv-pack.json";
+
+/** Pack ID prefix identifying an installed Palworld TCG pack. */
+export const PALWORLD_PACK_ID_PREFIX = "palworld-";
+
+/** Return true if a pack entry identifies a Palworld TCG pack. */
+export function isPalworldPack(pack: { readonly packId?: string; readonly displayName?: string }): boolean {
+  const packId = pack.packId?.trim().toLowerCase();
+  if (packId !== undefined && packId.length > 0) {
+    return packId.startsWith(PALWORLD_PACK_ID_PREFIX);
+  }
+  return pack.displayName?.toLowerCase().includes("palworld") ?? false;
+}
+
+/** Return true when at least one enabled pack is a Palworld TCG pack. */
+export function hasEnabledPalworldPack<
+  T extends { readonly enabled: boolean; readonly packId?: string; readonly displayName?: string },
+>(packs: readonly T[]): boolean {
+  return packs.some((p) => p.enabled && isPalworldPack(p));
+}
+
 /** Model profile supported by bundled universal v0.20.0 weights. */
 export const SUPPORTED_MODEL_PROFILE = UNIVERSAL_MODEL_PROFILE;
 

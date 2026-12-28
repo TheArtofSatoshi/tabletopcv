@@ -90,6 +90,43 @@
           </div>
         </section>
 
+        <section class="panel inferred-deck-panel" id="inferred-deck-panel">
+          <div class="panel-head">
+            <h2>Inferred Decklists</h2>
+            <div class="inferred-deck-head-controls">
+              <div class="deck-tabs" role="group" aria-label="Player inferred deck">
+                <button id="inferred-tab-p1" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">P1</button>
+                <button id="inferred-tab-p2" type="button" class="mini-btn tab-btn" aria-pressed="false">P2</button>
+              </div>
+              <button
+                id="inferred-deck-toggle"
+                type="button"
+                class="mini-btn"
+                aria-expanded="true"
+                aria-controls="inferred-deck-body"
+              >Hide</button>
+            </div>
+          </div>
+          <div id="inferred-deck-body" class="inferred-deck-body">
+            <div class="inferred-deck-meta">
+              <span id="inferred-deck-summary" class="mono-tag">0 main · 0 soul</span>
+            </div>
+            <ul id="inferred-deck-list" class="inferred-deck-list">
+              <li class="empty-note">Cards detected on the table will populate each player's inferred decklist.</li>
+            </ul>
+            <div class="inferred-deck-actions">
+              <button id="copy-deck-btn" type="button" class="mini-btn" disabled>Copy List</button>
+              <a
+                id="open-pwc-link"
+                class="mini-btn mini-link is-disabled"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-disabled="true"
+              >Open in PalworldCenter ↗</a>
+            </div>
+          </div>
+        </section>
+
         <section class="panel deck-panel" id="deck-panel">
           <div class="panel-head">
             <h2>Decklist Prior (Optional)</h2>

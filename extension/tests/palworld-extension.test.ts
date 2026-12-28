@@ -3,13 +3,27 @@
 // YouTube/Twitch Palworld stream matching, PalworldCenter externally_connectable handoff, and
 // rich ViewAdapter messaging.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { handleExternalSiteMessage } from "../src/background.js";
 import { extractCatalogDetails, hasRichDetails, parseCardDetails, sanitizeTrustedHttpsUrl } from "../src/card-details.js";
+import {
+  ALLOWED_EXTERNAL_ORIGINS,
+  hasEnabledPalworldPack,
+  isPalworldPack,
+  PALWORLD_HOSTED_PACK_URL,
+  PALWORLD_PACK_ID_PREFIX,
+} from "../src/constants.js";
 import { parseToView, VIEW_TAG } from "../src/messages.js";
+import { canonicalizePackUrl } from "../src/pack-verify.js";
 import { type MatchablePack, matchYouTubeTitlePacks, resolveStreamActivation } from "../src/stream-match.js";
 import { createRichViewAdapter } from "../src/view-adapter.js";
+
+const extRoot = fileURLToPath(new URL("..", import.meta.url));
 
 const PALWORLD_PACK: MatchablePack = {
   packKey: "url:palworld-bilingual",
@@ -245,5 +259,79 @@ describe("Palworld stream matching & PalworldCenter handoff", () => {
     expect(adapter.message({ tag: VIEW_TAG, kind: "size", cardId: "ETD01-001", seq: 1, width: 360, height: 220 })).toBe(true);
     expect(adapter.show(card, layout)).toBe(true);
     expect(placed.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("One-click hosted Palworld TCG pack install flow", () => {
+  it("canonicalizes PALWORLD_HOSTED_PACK_URL cleanly and matches ALLOWED_EXTERNAL_ORIGINS", async () => {
+    const canon = canonicalizePackUrl(PALWORLD_HOSTED_PACK_URL);
+    expect(canon.ok).toBe(true);
+    if (canon.ok) {
+      expect(canon.url).toBe("https://palworldcenter.com/packs/palworld/tabletopcv-pack.json");
+      expect(canon.origin).toBe("https://palworldcenter.com");
+      expect(ALLOWED_EXTERNAL_ORIGINS.has(canon.origin)).toBe(true);
+
+      const openManager = vi.fn(async () => undefined);
+      const res = await handleExternalSiteMessage({ type: "install-pack", url: canon.url }, canon.origin, {
+        version: "0.1.0",
+        openManager,
+      });
+      expect(res).toEqual({ ok: true, openedManager: true });
+      expect(openManager).toHaveBeenCalledWith(canon.url);
+    }
+  });
+
+  it("detects enabled Palworld packs by packId prefix (and displayName fallback)", () => {
+    expect(PALWORLD_PACK_ID_PREFIX).toBe("palworld-");
+    expect(hasEnabledPalworldPack([])).toBe(false);
+    const otherPack: MatchablePack = {
+      packKey: "url:other",
+      packId: "sorcery-en",
+      displayName: "Sorcery",
+      enabled: true,
+      twitchCategories: [],
+    };
+    const disabledPalworld: MatchablePack = {
+      packKey: "url:pw",
+      packId: "palworld-ocg-en-jp",
+      displayName: "Palworld Official Card Game (EN+JP)",
+      enabled: false,
+      twitchCategories: [],
+    };
+    const enabledPalworld: MatchablePack = {
+      ...disabledPalworld,
+      enabled: true,
+    };
+    expect(hasEnabledPalworldPack([otherPack])).toBe(false);
+    expect(hasEnabledPalworldPack([disabledPalworld])).toBe(false);
+    expect(hasEnabledPalworldPack([enabledPalworld])).toBe(true);
+    expect(isPalworldPack({ packId: "palworld-en" })).toBe(true);
+    expect(isPalworldPack({ packId: "other-game", displayName: "Palworld Fake" })).toBe(false);
+    expect(hasEnabledPalworldPack([PALWORLD_PACK])).toBe(true);
+  });
+
+  it("exposes install buttons in popup.html and manager.html without violating security hygiene", () => {
+    const popupHtml = readFileSync(join(extRoot, "static", "popup.html"), "utf-8");
+    const managerHtml = readFileSync(join(extRoot, "static", "manager.html"), "utf-8");
+    const popupTs = readFileSync(join(extRoot, "src", "popup.ts"), "utf-8");
+    const managerTs = readFileSync(join(extRoot, "src", "manager.ts"), "utf-8");
+
+    expect(popupHtml).toContain('id="install-palworld-btn"');
+    expect(popupHtml).toContain("Install Palworld TCG Pack");
+    expect(/<button[^>]*id="install-palworld-btn"[^>]*\bhidden\b/.test(popupHtml)).toBe(true);
+    expect(/type\s*=\s*["']file["']|webkitdirectory/i.test(popupHtml)).toBe(false);
+    expect(/\son[a-z]+\s*=/i.test(popupHtml)).toBe(false);
+
+    expect(managerHtml).toContain('id="install-palworld-preset-btn"');
+    expect(managerHtml).toContain("Palworld TCG (EN+JP) · palworldcenter.com");
+    expect(/\son[a-z]+\s*=/i.test(managerHtml)).toBe(false);
+
+    const forbidden = /\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML|document\.write\s*\(|\beval\s*\(|\bnew\s+Function\b/;
+    expect(forbidden.test(popupTs)).toBe(false);
+    expect(forbidden.test(managerTs)).toBe(false);
+    expect(popupTs).toContain("PALWORLD_HOSTED_PACK_URL");
+    expect(managerTs).toContain("PALWORLD_HOSTED_PACK_URL");
+    expect(managerTs).toContain("namesOnly (optional tooltip art from trusted pack homepage when enabled)");
+    expect(managerTs).toContain("Manual picker by default (optional title auto-match toggle in popup)");
   });
 });

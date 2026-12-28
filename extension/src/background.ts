@@ -62,6 +62,7 @@ async function listMatchablePacks(): Promise<MatchablePack[]> {
     const packs = await db.listPacks();
     return packs.map((p) => ({
       packKey: p.packKey,
+      packId: p.packId,
       displayName: p.displayName,
       enabled: p.enabled,
       twitchCategories: p.twitchCategories,

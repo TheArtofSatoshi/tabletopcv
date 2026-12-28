@@ -5,7 +5,7 @@
 // inputs (folder picking lives exclusively in the persistent full-tab Pack Manager `manager.html`).
 
 import { type RecentHoveredCard, sanitizeTrustedHttpsUrl } from "./card-details.js";
-import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
+import { BUILTIN_TOY_PACK_KEY, hasEnabledPalworldPack, PALWORLD_HOSTED_PACK_URL, STORAGE_KEYS } from "./constants.js";
 import type { TabWatchStatus } from "./messages.js";
 import type { ChannelPackPrefs, MatchablePack } from "./stream-match.js";
 
@@ -19,6 +19,7 @@ const statusPill = byId<HTMLElement>("status-pill");
 const statusLine = byId<HTMLElement>("status-line");
 const detailLine = byId<HTMLElement>("detail-line");
 const suggestBtn = byId<HTMLButtonElement>("suggest-btn");
+const installPalworldBtn = byId<HTMLButtonElement>("install-palworld-btn");
 const pickerSection = byId<HTMLElement>("picker-section");
 const packSelect = byId<HTMLSelectElement>("pack-select");
 const rememberWrap = byId<HTMLElement>("remember-wrap");
@@ -147,6 +148,9 @@ async function loadState(): Promise<void> {
     : [];
   renderRecentCards(recent);
 
+  const hasPalworldPack = hasEnabledPalworldPack(packs);
+  installPalworldBtn.hidden = hasPalworldPack;
+
   const tab = tabs[0];
   currentTabId = tab?.id ?? null;
 
@@ -166,7 +170,9 @@ async function loadState(): Promise<void> {
     statusPill.className = "pill pill-idle";
     statusPill.textContent = "Standby";
     statusLine.textContent = "Open a YouTube or Twitch video, or test offline on the Toy Table.";
-    detailLine.textContent = "Install the Palworld TCG pack in Manage Packs for rich stats & art.";
+    detailLine.textContent = hasPalworldPack
+      ? "Palworld TCG pack ready — hover cards on YouTube or Twitch."
+      : "Install the Palworld TCG pack for rich stats, JP names & card art.";
     pickerSection.hidden = true;
     return;
   }
@@ -240,6 +246,19 @@ suggestBtn.addEventListener("click", () => {
   if (currentStatus?.suggestedPackKey) {
     void applySelection(currentStatus.suggestedPackKey);
   }
+});
+
+installPalworldBtn.addEventListener("click", () => {
+  void (async () => {
+    try {
+      await chrome.runtime.sendMessage({
+        type: "open-manager",
+        installUrl: PALWORLD_HOSTED_PACK_URL,
+      });
+    } finally {
+      window.close();
+    }
+  })();
 });
 
 showArtCheck.addEventListener("change", () => {

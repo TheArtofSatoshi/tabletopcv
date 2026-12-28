@@ -25,10 +25,14 @@
       <div class="add-grid">
         <div class="add-box">
           <h3>Add Pack by HTTPS URL</h3>
-          <p class="help">Paste a <code>https://.../tabletopcv-pack.json</code> URL served with <code>Access-Control-Allow-Origin: *</code> (e.g. GitHub Pages, Hugging Face, or static object storage).</p>
+          <p id="pack-url-help" class="help">Paste a <code>https://.../tabletopcv-pack.json</code> URL served with <code>Access-Control-Allow-Origin: *</code> (e.g. GitHub Pages, Hugging Face, or static object storage).</p>
           <div class="url-row">
-            <input id="pack-url-input" type="url" class="text-input" placeholder="https://example.com/packs/my-game/tabletopcv-pack.json" autocomplete="off" spellcheck="false" />
+            <input id="pack-url-input" type="url" class="text-input" aria-label="Pack manifest HTTPS URL" aria-describedby="pack-url-help" placeholder="https://example.com/packs/my-game/tabletopcv-pack.json" autocomplete="off" spellcheck="false" />
             <button id="inspect-url-btn" type="button" class="btn btn-primary">Inspect Pack</button>
+          </div>
+          <div class="preset-row">
+            <span class="preset-label">Quick inspect:</span>
+            <button id="install-palworld-preset-btn" type="button" class="btn btn-preset">Palworld TCG (EN+JP) · palworldcenter.com</button>
           </div>
         </div>
 

@@ -14,6 +14,7 @@ import {
   type FrameEvidenceV1,
   type LoadedRelease,
   type LoadOptions,
+  type Quad,
 } from "@tabletopcv/core";
 import {
   BoardGraph,
@@ -24,6 +25,13 @@ import {
   type TrackSnapshot,
 } from "@tabletopcv/core/experimental";
 
+import {
+  buildPalworldCenterImportUrl,
+  encodePwcDeckCode,
+  formatPalworldDeckTextList,
+  type InferredDeckEntry,
+  type PlayerInferredDeck,
+} from "./deck-export.js";
 import {
   buildPalworldZonePriors,
   classifyCardOrientation,
@@ -39,6 +47,8 @@ import {
   type PalworldZoneLayout,
 } from "./zones.js";
 
+export type { InferredDeckEntry, PlayerInferredDeck };
+
 export type PalworldTimeOfDay = "day" | "night";
 
 export interface TrackedPalworldCard {
@@ -51,6 +61,7 @@ export interface TrackedPalworldCard {
   readonly orientation: PalworldOrientation;
   readonly state: BoardTrackState;
   readonly box: readonly [number, number, number, number];
+  readonly quad: Quad | null;
   readonly normalizedCenter: { readonly nx: number; readonly ny: number };
   readonly assignedStructureTrackId: string | null;
   readonly meta: PalworldCatalogCardMeta | null;
@@ -78,6 +89,7 @@ export interface PlayerBoardSnapshot {
   readonly palLimitUsed: number;
   readonly seenCardIds: readonly string[];
   readonly luckyCardsSeen: number;
+  readonly inferredDeck: PlayerInferredDeck;
 }
 
 export type PalworldMatchEventKind =
@@ -162,6 +174,14 @@ export class PalworldMatchTracker {
     p2: { total: 0, standing: 0, rested: 0 },
   };
   private readonly seenBySide: Record<PalworldPlayerSide, Set<string>> = { p1: new Set(), p2: new Set() };
+  private readonly maxCopiesBySide: Record<PalworldPlayerSide, Map<string, number>> = {
+    p1: new Map(),
+    p2: new Map(),
+  };
+  private readonly seenMetaBySide: Record<PalworldPlayerSide, Map<string, PalworldCatalogCardMeta>> = {
+    p1: new Map(),
+    p2: new Map(),
+  };
   private readonly graveyardBySide: Record<PalworldPlayerSide, string[]> = { p1: [], p2: [] };
   private readonly events: PalworldMatchEvent[] = [];
   private featuredCard: PalworldCatalogCardMeta | null = null;
@@ -202,7 +222,11 @@ export class PalworldMatchTracker {
   pinFeaturedCard(cardId: string | null): void {
     this.pinnedCardId = cardId;
     if (cardId) {
-      this.featuredCard = this.catalogMeta.get(cardId) ?? this.featuredCard;
+      this.featuredCard =
+        this.catalogMeta.get(cardId) ??
+        this.seenMetaBySide.p1.get(cardId) ??
+        this.seenMetaBySide.p2.get(cardId) ??
+        this.featuredCard;
     }
   }
 
@@ -234,7 +258,7 @@ export class PalworldMatchTracker {
       const meta = this.catalogMeta.get(resolvedCardId) ?? defaultMetaFor(resolvedCardId, resolvedName);
       const center = trackCenterNormalized(track, frameWidth, frameHeight);
       const { side, zone } = classifyTableZone(center.nx, center.ny, this.layout);
-      const orientation = classifyCardOrientation(track.box, meta.kind);
+      const orientation = classifyCardOrientation(track.box, meta.kind, track.quad);
 
       rawTracked.push({
         trackId: track.trackId,
@@ -246,11 +270,13 @@ export class PalworldMatchTracker {
         orientation,
         state: track.state,
         box: track.box,
+        quad: track.quad,
         normalizedCenter: center,
         meta,
       });
 
       this.seenBySide[side].add(resolvedCardId);
+      this.seenMetaBySide[side].set(resolvedCardId, meta);
       if (zone === "graveyard" && !this.graveyardBySide[side].includes(resolvedCardId)) {
         this.graveyardBySide[side].push(resolvedCardId);
       }
@@ -406,6 +432,74 @@ export class PalworldMatchTracker {
         if (pal.orientation === "stand") standingStrike += str;
       }
 
+      // Track simultaneous distinct trackIds per cardId across all on-table zones (including graveyard top)
+      // and retain the running maximum copy count seen across the match (minimum 1 once seen).
+      const activeTrackIdsByCard = new Map<string, Set<string>>();
+      for (const card of mine) {
+        let trackIds = activeTrackIdsByCard.get(card.cardId);
+        if (!trackIds) {
+          trackIds = new Set<string>();
+          activeTrackIdsByCard.set(card.cardId, trackIds);
+        }
+        trackIds.add(card.trackId);
+      }
+      const maxCopies = this.maxCopiesBySide[side];
+      for (const [cardId, trackIds] of activeTrackIdsByCard.entries()) {
+        const prevCount = maxCopies.get(cardId) ?? 0;
+        const count = Math.max(1, trackIds.size);
+        if (count > prevCount) {
+          maxCopies.set(cardId, count);
+        }
+      }
+
+      const mainEntries: InferredDeckEntry[] = [];
+      const soulEntries: InferredDeckEntry[] = [];
+      const sortedCards = [...maxCopies.entries()].sort(([a], [b]) => {
+        const ua = a.toUpperCase();
+        const ub = b.toUpperCase();
+        return ua < ub ? -1 : ua > ub ? 1 : 0;
+      });
+      for (const [cardId, count] of sortedCards) {
+        const meta = this.catalogMeta.get(cardId) ?? this.seenMetaBySide[side].get(cardId) ?? defaultMetaFor(cardId, null);
+        const entry: InferredDeckEntry = {
+          cardId,
+          name: meta.name,
+          kind: meta.kind,
+          count,
+          palworldCenterUrl: meta.palworldCenterUrl ?? null,
+        };
+        if (meta.kind === "soul") {
+          soulEntries.push(entry);
+        } else {
+          mainEntries.push(entry);
+        }
+      }
+
+      const mainIds: string[] = [];
+      let totalMainCopies = 0;
+      for (const entry of mainEntries) {
+        totalMainCopies += entry.count;
+        for (let i = 0; i < entry.count; i += 1) mainIds.push(entry.cardId);
+      }
+      const soulIds: string[] = [];
+      let totalSoulCopies = 0;
+      for (const entry of soulEntries) {
+        totalSoulCopies += entry.count;
+        for (let i = 0; i < entry.count; i += 1) soulIds.push(entry.cardId);
+      }
+
+      const hasAnyCards = totalMainCopies + totalSoulCopies > 0;
+      const deckMeta = { name: `${label} (Live)`, region: "en" };
+      const inferredDeck: PlayerInferredDeck = {
+        main: mainEntries,
+        soul: soulEntries,
+        totalMainCopies,
+        totalSoulCopies,
+        pwcCode: hasAnyCards ? encodePwcDeckCode(mainIds, soulIds, deckMeta) : null,
+        palworldCenterImportUrl: hasAnyCards ? buildPalworldCenterImportUrl(mainIds, soulIds, deckMeta) : null,
+        textList: formatPalworldDeckTextList(mainEntries, soulEntries),
+      };
+
       const seenCardIds = Array.from(this.seenBySide[side]);
       let luckyCardsSeen = 0;
       for (const cid of seenCardIds) {
@@ -434,6 +528,7 @@ export class PalworldMatchTracker {
         palLimitUsed: Math.min(MAX_PALS_IN_BASE, pals.length),
         seenCardIds,
         luckyCardsSeen,
+        inferredDeck,
       };
     };
 

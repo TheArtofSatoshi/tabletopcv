@@ -91,6 +91,17 @@ body {
   background: rgba(56, 189, 248, 0.25);
 }
 
+.btn-palworld {
+  margin-top: 4px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #a7f3d0;
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.btn-palworld:hover {
+  background: rgba(16, 185, 129, 0.26);
+}
+
 .picker, .prefs-box {
   display: flex;
   flex-direction: column;
@@ -223,6 +234,11 @@ body {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.btn:focus-visible {
+  outline: 2px solid #c4b5fd;
+  outline-offset: 2px;
 }
 
 .btn-primary {

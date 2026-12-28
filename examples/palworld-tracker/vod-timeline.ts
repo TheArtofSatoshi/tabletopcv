@@ -20,6 +20,7 @@ import {
   type BoardGraphConfig,
 } from "@tabletopcv/core/experimental";
 
+import type { PlayerInferredDeck } from "./deck-export.js";
 import {
   PalworldMatchTracker,
   type PalworldMatchEvent,
@@ -58,6 +59,10 @@ export interface PalworldVodTimelineJson {
   readonly consolidatedTracks: Readonly<Record<string, readonly Record<string, unknown>[]>>;
   readonly playByPlay: readonly PalworldMatchEvent[];
   readonly finalBoard: PalworldMatchSnapshot | null;
+  readonly inferredDecks: {
+    readonly p1: PlayerInferredDeck;
+    readonly p2: PlayerInferredDeck;
+  } | null;
 }
 
 export async function extractPalworldVodTimeline(
@@ -141,6 +146,9 @@ export async function extractPalworldVodTimeline(
       consolidatedTracks,
       playByPlay: finalBoard ? finalBoard.recentEvents : [],
       finalBoard,
+      inferredDecks: finalBoard
+        ? { p1: finalBoard.p1.inferredDeck, p2: finalBoard.p2.inferredDeck }
+        : null,
     };
   } finally {
     await loaded.dispose();

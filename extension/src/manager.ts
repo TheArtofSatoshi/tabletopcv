@@ -12,7 +12,7 @@
 
 import { PACK_LIMITS, type PackBankEntry, type PackIssue, type PackManifestV1, selectPackBank, validatePackManifest } from "@tabletopcv/pack";
 
-import { MODE_A_PARSE_CEILINGS, SUPPORTED_MODEL_PROFILE } from "./constants.js";
+import { MODE_A_PARSE_CEILINGS, PALWORLD_HOSTED_PACK_URL, SUPPORTED_MODEL_PROFILE } from "./constants.js";
 import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry } from "./db.js";
 import {
   buildConsentSummary,
@@ -67,6 +67,7 @@ interface PendingConsent {
 
 const urlInput = byId<HTMLInputElement>("pack-url-input");
 const inspectUrlBtn = byId<HTMLButtonElement>("inspect-url-btn");
+const installPalworldPresetBtn = byId<HTMLButtonElement>("install-palworld-preset-btn");
 const folderInput = byId<HTMLInputElement>("local-folder-input");
 const toyBtn = byId<HTMLButtonElement>("open-toy-btn");
 const statusBanner = byId<HTMLElement>("status-banner");
@@ -94,6 +95,7 @@ function clearStatus(): void {
 function setBusy(next: boolean): void {
   busy = next;
   inspectUrlBtn.disabled = next;
+  installPalworldPresetBtn.disabled = next;
   folderInput.disabled = next;
   consentConfirmBtn.disabled = next;
 }
@@ -127,13 +129,13 @@ function showConsent(pending: PendingConsent): void {
   addRow("Card Count", s.cardCount !== null ? String(s.cardCount) : "Verified on load");
   addRow("Declared Size", `${formatBytes(s.declaredTotalBytes)}${s.hasSpatial ? " (includes spatial index)" : ""}`);
   addRow("License", s.license);
-  addRow("Art Mode", "namesOnly (no remote card images in v0.1)");
+  addRow("Art Mode", "namesOnly (optional tooltip art from trusted pack homepage when enabled)");
   addRow("Origins", s.origins.length > 0 ? s.origins.join(", ") : "None (local folder — zero network requests)");
   addRow(
     "Twitch Matchers",
     s.twitchCategories.length > 0 ? s.twitchCategories.join(", ") : "None (manual activation only)",
   );
-  addRow("YouTube Activation", "Manual per-tab / per-channel picker only (v0.1 never auto-activates from titles)");
+  addRow("YouTube Activation", "Manual picker by default (optional title auto-match toggle in popup)");
   consentBody.appendChild(metaList);
 
   if (pending.diff?.changed) {
@@ -670,6 +672,11 @@ async function renderAll(): Promise<void> {
 
 inspectUrlBtn.addEventListener("click", () => {
   void startRemoteInspect(urlInput.value);
+});
+
+installPalworldPresetBtn.addEventListener("click", () => {
+  urlInput.value = PALWORLD_HOSTED_PACK_URL;
+  void startRemoteInspect(PALWORLD_HOSTED_PACK_URL);
 });
 
 urlInput.addEventListener("keydown", (ev) => {
