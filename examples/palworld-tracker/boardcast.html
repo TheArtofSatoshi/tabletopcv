@@ -1,0 +1,186 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Palworld Boardcast · Synchronized VOD Replay &amp; Fork-to-Play</title>
+  <link rel="stylesheet" href="/boardcast.css" />
+  <script type="module" src="/boardcast.js"></script>
+</head>
+<body>
+  <a href="#main-stage" class="skip-link visually-hidden">Skip to replay stage</a>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark">PALWORLD BOARDCAST</span>
+        <h1 id="match-title" class="match-title" tabindex="-1">Palworld TCG Replay</h1>
+        <span id="match-event" class="pill pill-event" hidden></span>
+      </div>
+      <div class="toolbar">
+        <span id="status-badge" class="pill pill-idle">Ready</span>
+        <div class="file-btn-wrap">
+          <input id="boardcast-file" type="file" accept="application/json,.json" class="visually-hidden" />
+          <label for="boardcast-file" class="btn btn-file">Load boardcast.json</label>
+        </div>
+        <button id="flip-btn" type="button" class="btn" aria-pressed="false">Perspective: P1 Bottom</button>
+        <a href="/" class="btn btn-link">← Live Tracker</a>
+      </div>
+    </header>
+
+    <nav class="turn-scrubber" aria-label="Turn scrubber">
+      <div class="scrubber-head">
+        <div class="scrubber-lead">
+          <span class="scrubber-tagline">FLIP TO ANY TURN. THE STREAM FOLLOWS.</span>
+          <span id="turn-readout" class="turn-readout">No replay loaded</span>
+        </div>
+        <div class="scrubber-controls">
+          <button id="prev-turn-btn" type="button" class="btn" disabled>← Prev</button>
+          <button id="next-turn-btn" type="button" class="btn" disabled>Next →</button>
+          <span class="kbd-hint" aria-hidden="true">Keys: ← / →</span>
+        </div>
+      </div>
+      <ol id="turn-strip" class="turn-strip" role="list"></ol>
+    </nav>
+
+    <main id="main-stage" class="main-layout">
+      <div class="split-stage">
+        <section class="panel stream-panel">
+          <div class="panel-head">
+            <h2>Synchronized Stream</h2>
+            <div class="stream-head-meta">
+              <span id="source-badge" class="pill pill-idle">No Source</span>
+              <span id="stream-clock" class="mono-tag">00:00</span>
+              <button id="sync-btn" type="button" class="mini-btn is-active" aria-pressed="true">Auto-Follow: ON</button>
+            </div>
+          </div>
+
+          <div class="video-viewport" id="video-viewport">
+            <iframe
+              id="yt-iframe"
+              class="video-el"
+              title="Synchronized Palworld match video"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowfullscreen
+              hidden
+            ></iframe>
+            <video id="local-video" class="video-el" playsinline controls hidden></video>
+            <div id="video-placeholder" class="video-placeholder">
+              <p id="video-placeholder-title" class="placeholder-title">Load a boardcast.json replay to begin</p>
+              <p id="video-placeholder-sub" class="placeholder-sub">
+                Drop a PalworldBoardcastV1 JSON file anywhere on this window, or attach a local MP4 stream below.
+              </p>
+              <div class="placeholder-actions">
+                <div class="file-btn-wrap">
+                  <input id="local-video-input" type="file" accept="video/*" class="visually-hidden" />
+                  <label for="local-video-input" class="mini-btn btn-file">Attach Local Video (MP4 / WebM)</label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="fork-bar">
+            <div class="fork-bar-head">
+              <h3>Fork This Turn → Play vs Bot</h3>
+              <span id="fork-turn-meta" class="mono-tag">—</span>
+            </div>
+            <div class="fork-actions">
+              <a
+                id="fork-p1-link"
+                class="btn btn-fork-p1 is-disabled"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-disabled="true"
+              >Fork Turn as P1 → Play vs Bot ↗</a>
+              <a
+                id="fork-p2-link"
+                class="btn btn-fork-p2 is-disabled"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-disabled="true"
+              >Fork Turn as P2 → Play vs Bot ↗</a>
+              <button id="copy-fork-btn" type="button" class="btn" disabled>Copy P1 Fork Code</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel mirror-panel">
+          <div class="panel-head">
+            <h2>Digital Mirror Board</h2>
+            <div class="board-status-pills">
+              <span id="board-turn-pill" class="pill pill-idle">Turn —</span>
+              <span id="board-time-pill" class="pill pill-day">☀ Day</span>
+            </div>
+          </div>
+          <div id="mirror-board" class="mirror-board">
+            <div id="top-side-board" class="side-board side-top"></div>
+            <div id="board-divider" class="board-divider">
+              <span id="divider-label" class="divider-label">Load a Boardcast replay to inspect the table state</span>
+            </div>
+            <div id="bottom-side-board" class="side-board side-bottom"></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="drawer-grid">
+        <section class="panel events-panel">
+          <div class="panel-head">
+            <h2>Turn Action &amp; Effect Log</h2>
+            <div class="panel-controls">
+              <div class="seg-group" role="group" aria-label="Event log scope">
+                <button id="events-scope-turn" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">This Turn</button>
+                <button id="events-scope-all" type="button" class="mini-btn tab-btn" aria-pressed="false">All Turns</button>
+              </div>
+              <span id="event-count" class="mono-tag">0 events</span>
+            </div>
+          </div>
+          <ul id="event-log" class="event-log" role="list">
+            <li class="empty-note">Select a turn to inspect play-by-play actions and triggered card effects.</li>
+          </ul>
+        </section>
+
+        <aside class="panel spotlight-panel">
+          <div class="panel-head">
+            <h2>Card Inspector</h2>
+            <span id="spotlight-id" class="mono-tag">—</span>
+          </div>
+          <div id="spotlight-body" class="spotlight-body">
+            <p class="empty-note">Click or hover any card on the Digital Mirror Board or event log to inspect art, stats, and rules.</p>
+          </div>
+        </aside>
+
+        <section class="panel decks-panel">
+          <div class="panel-head">
+            <h2>Inferred Decklists</h2>
+            <div class="seg-group" role="group" aria-label="Inferred deck player">
+              <button id="deck-tab-p1" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">P1</button>
+              <button id="deck-tab-p2" type="button" class="mini-btn tab-btn" aria-pressed="false">P2</button>
+            </div>
+          </div>
+          <div class="deck-meta-row">
+            <span id="deck-player-name" class="deck-player-name">Player 1</span>
+            <span id="deck-summary" class="mono-tag">0 main · 0 soul</span>
+          </div>
+          <ul id="deck-list" class="deck-list" role="list">
+            <li class="empty-note">Inferred decklists will appear here once a Boardcast replay is loaded.</li>
+          </ul>
+          <div class="deck-actions">
+            <button id="copy-deck-btn" type="button" class="mini-btn" disabled>Copy List</button>
+            <button id="copy-pwc-btn" type="button" class="mini-btn" disabled>Copy PWC Code</button>
+            <a
+              id="open-deck-link"
+              class="mini-btn mini-link is-disabled"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-disabled="true"
+            >Open Deck Builder ↗</a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="sr-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

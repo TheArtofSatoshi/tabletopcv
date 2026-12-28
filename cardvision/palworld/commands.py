@@ -13,6 +13,9 @@
                                    [--hosted-base-url HTTPS_URL] [--overwrite] [--json]
     tabletopcv palworld benchmark --release R.json --scenes DIR
                                   [--spatial S.json] [--max-wrong RATE] [--out FILE] [--json]
+    tabletopcv palworld boardcast --jsonl RESULTS.jsonl --catalog catalog.json --out boardcast.json
+                                  [--youtube-id ID] [--title TITLE] [--p1 NAME] [--p2 NAME]
+                                  [--split vertical|horizontal] [--min-turn-gap SECONDS] [--json]
 """
 
 from __future__ import annotations
@@ -98,12 +101,32 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     bench.add_argument("--out", type=Path, metavar="FILE", help="optional path to write JSON benchmark report")
     bench.add_argument("--json", action="store_true", help="print machine-readable JSON report to stdout")
 
+    bc = sub.add_parser(
+        "boardcast",
+        help="Build a synchronized Palworld Boardcast replay JSON (auto turns + PWCF fork codes) from infer JSONL.",
+        description="Convert `tabletopcv infer --board-graph --bidirectional` JSONL into a PalworldBoardcastV1 replay.",
+    )
+    bc.add_argument("--jsonl", required=True, type=Path, metavar="FILE", help="infer --board-graph JSONL file")
+    bc.add_argument("--catalog", required=True, type=Path, metavar="FILE", help="Palworld catalog.json")
+    bc.add_argument("--out", required=True, type=Path, metavar="FILE", help="output boardcast.json path")
+    bc.add_argument("--id", dest="boardcast_id", metavar="SLUG", help="replay slug identifier")
+    bc.add_argument("--title", default="Palworld TCG Match Replay", help="display title for the match")
+    bc.add_argument("--event", dest="event_name", metavar="TEXT", help="optional tournament/event label")
+    bc.add_argument("--youtube-id", metavar="ID", help="optional YouTube video ID for synchronized embed playback")
+    bc.add_argument("--video-url", metavar="URL", help="optional local/HTTPS video URL")
+    bc.add_argument("--p1", default="Player 1", help="Player 1 display label")
+    bc.add_argument("--p2", default="Player 2", help="Player 2 display label")
+    bc.add_argument("--split", choices=("vertical", "horizontal"), default="vertical", help="table split orientation")
+    bc.add_argument("--min-turn-gap", type=float, default=12.0, help="minimum seconds between auto-detected turns")
+    bc.add_argument("--every", type=float, default=None, help="sampling cadence in seconds (recorded in metadata)")
+    bc.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
+
 
 def run(args: argparse.Namespace) -> int:
     """Execute ``palworld export-catalog`` or ``palworld build-pack``."""
     action = getattr(args, "palworld_action", None)
     if action is None:
-        print("usage: tabletopcv palworld {export-catalog,build-pack,benchmark} ...", file=sys.stderr)
+        print("usage: tabletopcv palworld {export-catalog,build-pack,benchmark,boardcast} ...", file=sys.stderr)
         return 2
 
     if action == "export-catalog":
@@ -244,6 +267,50 @@ def run(args: argparse.Namespace) -> int:
                     f"tau={rec['tau']}, delta={rec['delta']} -> "
                     f"{rec['namedRightPct']:.2f}% named right, {rec['wrongOfShownPct']:.2f}% wrong of shown"
                 )
+        return 0
+
+    if action == "boardcast":
+        from cardvision.palworld.boardcast import generate_boardcast_from_jsonl
+
+        try:
+            summary = generate_boardcast_from_jsonl(
+                args.jsonl,
+                args.catalog,
+                args.out,
+                boardcast_id=args.boardcast_id,
+                title=args.title,
+                event_name=args.event_name,
+                youtube_id=args.youtube_id,
+                video_url=args.video_url,
+                p1_label=args.p1,
+                p2_label=args.p2,
+                split=args.split,
+                min_turn_gap_sec=args.min_turn_gap,
+                sample_every_sec=args.every,
+            )
+        except Exception as exc:
+            print(f"tabletopcv palworld boardcast: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "outPath": str(summary.out_path),
+                        "frames": summary.frames,
+                        "turns": summary.turns,
+                        "events": summary.events,
+                        "distinctCards": summary.distinct_cards,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"wrote {summary.out_path}: {summary.turns} turns, {summary.events} events, "
+                f"{summary.distinct_cards} distinct cards across {summary.frames} frames"
+            )
         return 0
 
     return 2

@@ -167,3 +167,37 @@ counters, Day/Night toggle, live per-player inferred decklists with **Copy Text*
 **PalworldCenter `PWC.` Deck Builder** import links, Featured Card Spotlight, clickable
 Play-by-Play VOD seeking, and Timeline JSON export), or add `http://127.0.0.1:8766/?transparent=1`
 as a transparent OBS Browser Source.
+
+## 6. Palworld Boardcast — Synchronized Replays & Fork-to-Play
+
+Turn any recorded Palworld match video into a synchronized **Boardcast** replay dashboard
+(side-by-side YouTube/MP4 stream + interactive digital mirror board + clickable Turn scrubber +
+per-turn **`Fork Turn → Play vs Bot`** links into `palworldcenter.com/play/local?fork=PWCF...`):
+
+```bash
+# 1. Run bidirectional BoardGraph tracking on sampled match frames
+tabletopcv infer match-frames/ \
+  --release "$PALWORLD/release/release.json" \
+  --spatial "$PALWORLD/release/spatial.json" \
+  --board-graph --bidirectional > match.jsonl
+
+# 2. Segment turns and encode per-turn PWCF. fork codes + PWC. inferred decklists
+tabletopcv palworld boardcast \
+  --jsonl match.jsonl \
+  --catalog "$PALWORLD/release/catalog.json" \
+  --out "$PALWORLD/boardcast.json" \
+  --youtube-id CwfKePkDAHA \
+  --title "Palworld OCG Feature Match" \
+  --split horizontal
+
+# 3. Preview locally in the standalone Boardcast Replay Dashboard (/boardcast)
+node examples/palworld-tracker/serve.mjs \
+  --release "$PALWORLD/release" \
+  --images /path/to/palworldcenter.com/public/images/cards \
+  --boardcast "$PALWORLD/boardcast.json"
+```
+
+Open `http://127.0.0.1:8766/boardcast` (or upload `boardcast.json` directly on
+`https://palworldcenter.com/play/boardcast`) to flip between turns, inspect cards on the digital
+mirror board, and click **Fork Turn as P1 / P2** to take over any tournament turn against
+PalworldCenter's AI bot.

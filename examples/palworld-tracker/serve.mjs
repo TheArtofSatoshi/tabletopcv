@@ -3,7 +3,8 @@
 //
 // Usage:
 //   node examples/palworld-tracker/serve.mjs --release ~/Downloads/palworld-tcg/release \
-//     --images ~/CascadeProjects/palworldcenter.com/public/images/cards [--file match.mp4] [--port 8766]
+//     --images ~/CascadeProjects/palworldcenter.com/public/images/cards \
+//     [--file match.mp4] [--boardcast boardcast.json] [--port 8766]
 
 import { createReadStream, existsSync, statSync } from "node:fs";
 import http from "node:http";
@@ -44,7 +45,7 @@ function safeJoin(root, relPath) {
   return full;
 }
 
-function sendFile(req, res, filePath) {
+function sendFile(req, res, filePath, { coopCoep = true } = {}) {
   if (!filePath || !existsSync(filePath) || !statSync(filePath).isFile()) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Not found");
@@ -56,9 +57,13 @@ function sendFile(req, res, filePath) {
     "Content-Type": type,
     "Accept-Ranges": "bytes",
     "Access-Control-Allow-Origin": "*",
-    "Cross-Origin-Opener-Policy": "same-origin",
-    "Cross-Origin-Embedder-Policy": "require-corp",
     "Cross-Origin-Resource-Policy": "cross-origin",
+    ...(coopCoep
+      ? {
+          "Cross-Origin-Opener-Policy": "same-origin",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+        }
+      : {}),
   };
   const range = req.headers.range;
   if (range && range.startsWith("bytes=")) {
@@ -82,43 +87,61 @@ const { values } = parseArgs({
     release: { type: "string" },
     images: { type: "string" },
     file: { type: "string" },
+    boardcast: { type: "string" },
     port: { type: "string", default: "8766" },
   },
 });
 
-if (!values.release) {
-  console.error("Usage: node examples/palworld-tracker/serve.mjs --release DIR [--images DIR] [--file VIDEO] [--port 8766]");
+if (!values.release && !values.boardcast) {
+  console.error(
+    "Usage: node examples/palworld-tracker/serve.mjs [--release DIR] [--images DIR] [--file VIDEO] [--boardcast FILE.json] [--port 8766]",
+  );
   process.exit(2);
 }
 
-const releaseDir = resolve(values.release);
+const releaseDir = values.release ? resolve(values.release) : null;
 const imagesDir = values.images ? resolve(values.images) : null;
 const mediaFile = values.file ? resolve(values.file) : null;
+const boardcastFile = values.boardcast ? resolve(values.boardcast) : null;
 const port = Number.parseInt(values.port, 10) || 8766;
 
-const built = await esbuild.build({
-  entryPoints: [join(trackerDir, "overlay.ts")],
-  bundle: true,
-  write: false,
-  format: "esm",
-  platform: "browser",
-  target: "es2022",
-  alias: {
-    "@tabletopcv/core": join(browserRoot, "src", "core-entry.ts"),
-    "@tabletopcv/core/experimental": join(browserRoot, "src", "core-experimental-entry.ts"),
-  },
-});
-const overlayJs = built.outputFiles[0].text;
+const esbuildAlias = {
+  "@tabletopcv/core": join(browserRoot, "src", "core-entry.ts"),
+  "@tabletopcv/core/experimental": join(browserRoot, "src", "core-experimental-entry.ts"),
+};
+
+const [overlayBuilt, boardcastBuilt] = await Promise.all([
+  esbuild.build({
+    entryPoints: [join(trackerDir, "overlay.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    target: "es2022",
+    alias: esbuildAlias,
+  }),
+  esbuild.build({
+    entryPoints: [join(trackerDir, "boardcast-app.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    target: "es2022",
+    alias: esbuildAlias,
+  }),
+]);
+const overlayJs = overlayBuilt.outputFiles[0].text;
+const boardcastJs = boardcastBuilt.outputFiles[0].text;
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
   const p = url.pathname;
   if (p === "/" || p === "/overlay.html") {
-    sendFile(req, res, join(trackerDir, "overlay.html"));
+    sendFile(req, res, join(trackerDir, "overlay.html"), { coopCoep: true });
     return;
   }
   if (p === "/overlay.css") {
-    sendFile(req, res, join(trackerDir, "overlay.css"));
+    sendFile(req, res, join(trackerDir, "overlay.css"), { coopCoep: true });
     return;
   }
   if (p === "/overlay.js") {
@@ -130,20 +153,47 @@ const server = http.createServer((req, res) => {
     res.end(overlayJs);
     return;
   }
-  if (p.startsWith("/release/")) {
-    sendFile(req, res, safeJoin(releaseDir, p.slice("/release/".length)));
+  // Serve /boardcast assets WITHOUT COEP: require-corp so YouTube IFrame embeds are never blocked.
+  if (p === "/boardcast" || p === "/boardcast/" || p === "/boardcast.html") {
+    sendFile(req, res, join(trackerDir, "boardcast.html"), { coopCoep: false });
+    return;
+  }
+  if (p === "/boardcast.css") {
+    sendFile(req, res, join(trackerDir, "boardcast.css"), { coopCoep: false });
+    return;
+  }
+  if (p === "/boardcast.js") {
+    res.writeHead(200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+    });
+    res.end(boardcastJs);
+    return;
+  }
+  if (p === "/boardcast-data.json") {
+    if (boardcastFile) {
+      sendFile(req, res, boardcastFile, { coopCoep: false });
+    } else {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("No --boardcast file configured");
+    }
+    return;
+  }
+  if (p.startsWith("/release/") && releaseDir) {
+    sendFile(req, res, safeJoin(releaseDir, p.slice("/release/".length)), { coopCoep: true });
     return;
   }
   if (p.startsWith("/ort/")) {
-    sendFile(req, res, safeJoin(browserDist, p.slice("/ort/".length)));
+    sendFile(req, res, safeJoin(browserDist, p.slice("/ort/".length)), { coopCoep: true });
     return;
   }
   if (p.startsWith("/images/") && imagesDir) {
-    sendFile(req, res, safeJoin(imagesDir, p.slice("/images/".length)));
+    sendFile(req, res, safeJoin(imagesDir, p.slice("/images/".length)), { coopCoep: false });
     return;
   }
   if ((p === "/media" || (mediaFile && p === `/media/${encodeURIComponent(basename(mediaFile))}`)) && mediaFile) {
-    sendFile(req, res, mediaFile);
+    sendFile(req, res, mediaFile, { coopCoep: false });
     return;
   }
   res.writeHead(404);
@@ -154,6 +204,12 @@ server.listen(port, "127.0.0.1", () => {
   const base = `http://127.0.0.1:${port}/`;
   const mediaPath = mediaFile ? `/media/${encodeURIComponent(basename(mediaFile))}` : "";
   const fileSuffix = mediaPath ? `?file=${mediaPath}` : "";
-  console.log(`Palworld TCG Tracker: ${base}${fileSuffix}`);
-  console.log(`OBS Transparent HUD:  ${base}?transparent=1${mediaPath ? `&file=${mediaPath}` : ""}`);
+  const videoSuffix = mediaPath ? `?video=${mediaPath}` : "";
+  if (releaseDir) {
+    console.log(`Palworld TCG Tracker: ${base}${fileSuffix}`);
+    console.log(`OBS Transparent HUD:  ${base}?transparent=1${mediaPath ? `&file=${mediaPath}` : ""}`);
+  }
+  console.log(
+    `Palworld Boardcast:   ${base}boardcast${videoSuffix}${boardcastFile ? ` (${basename(boardcastFile)})` : ""}`,
+  );
 });

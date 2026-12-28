@@ -256,6 +256,8 @@ describe("@tabletopcv/core npm package", () => {
       ["examples/palworld-tracker/deck-export.ts", "palworld-tracker/deck-export.ts"],
       ["examples/palworld-tracker/zones.ts", "palworld-tracker/zones.ts"],
       ["examples/palworld-tracker/match-tracker.ts", "palworld-tracker/match-tracker.ts"],
+      ["examples/palworld-tracker/boardcast.ts", "palworld-tracker/boardcast.ts"],
+      ["examples/palworld-tracker/boardcast-app.ts", "palworld-tracker/boardcast-app.ts"],
       ["examples/palworld-tracker/vod-timeline.ts", "palworld-tracker/vod-timeline.ts"],
       ["examples/palworld-tracker/overlay.ts", "palworld-tracker/overlay.ts"],
     ] as const;

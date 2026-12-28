@@ -4,6 +4,7 @@
 
 import type { FrameEvidenceV1 } from "@tabletopcv/core";
 
+import { buildBoardcastFromSnapshots } from "./boardcast.js";
 import {
   createPalworldLiveTracker,
   type PalworldLiveHandle,
@@ -27,6 +28,7 @@ const mediaInput = byId<HTMLInputElement>("media-input");
 const timeBtn = byId<HTMLButtonElement>("time-btn");
 const obsBtn = byId<HTMLButtonElement>("obs-btn");
 const exportBtn = byId<HTMLButtonElement>("export-btn");
+const exportBoardcastBtn = byId<HTMLButtonElement>("export-boardcast-btn");
 const videoEl = byId<HTMLVideoElement>("video");
 const stillEl = byId<HTMLImageElement>("still");
 const hudCanvas = byId<HTMLCanvasElement>("hud-canvas");
@@ -62,6 +64,8 @@ let liveHandle: PalworldLiveHandle | null = null;
 let lastSnapshot: PalworldMatchSnapshot | null = null;
 let lastOverlaySourceSize: { width: number; height: number } | null = null;
 const recordedEvidence: FrameEvidenceV1[] = [];
+const recordedSnapshots: PalworldMatchSnapshot[] = [];
+const MAX_RECORDED_SNAPSHOTS = 3000;
 let analysisCanvas: HTMLCanvasElement | null = null;
 let analysisCtx: CanvasRenderingContext2D | null = null;
 let loopTimer: number | null = null;
@@ -361,6 +365,10 @@ async function stepVideoFrame(allowPaused = false): Promise<void> {
     const res = await liveHandle.pushVideo(videoEl, analysisCanvas, analysisCtx, tSec);
     if (res) {
       recordedEvidence.push(res.evidence);
+      recordedSnapshots.push(res.snapshot);
+      if (recordedSnapshots.length > MAX_RECORDED_SNAPSHOTS) {
+        recordedSnapshots.splice(0, recordedSnapshots.length - MAX_RECORDED_SNAPSHOTS);
+      }
       renderSnapshot(res.snapshot);
       drawOverlay(res.snapshot, analysisCanvas.width, analysisCanvas.height);
     }
@@ -388,6 +396,7 @@ async function analyzeStillImage(img: HTMLImageElement): Promise<void> {
   await liveHandle.pushFrame(frame, 0);
   const res = await liveHandle.pushFrame(frame, 0.5);
   recordedEvidence.push(res.evidence);
+  recordedSnapshots.push(res.snapshot);
   renderSnapshot(res.snapshot);
   drawOverlay(res.snapshot, img.naturalWidth, img.naturalHeight);
   window.requestAnimationFrame(() => {
@@ -567,6 +576,31 @@ exportBtn.addEventListener("click", () => {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = `palworld-match-timeline-${Date.now()}.json`;
+  a.click();
+});
+
+exportBoardcastBtn.addEventListener("click", () => {
+  const p1Label = p1NameInput.value.trim() || "Player 1";
+  const p2Label = p2NameInput.value.trim() || "Player 2";
+  const sourceVideoUrl =
+    !videoEl.hidden && initialFile && /^(?:https?:\/\/|\/[^/])/i.test(initialFile)
+      ? initialFile
+      : undefined;
+  const boardcast = buildBoardcastFromSnapshots(recordedSnapshots, {
+    id: `palworld-live-${Date.now()}`,
+    title: `${p1Label} vs ${p2Label}`,
+    p1Label,
+    p2Label,
+    ...(liveHandle ? { catalogMeta: liveHandle.catalogMeta } : {}),
+    source: {
+      type: sourceVideoUrl ? "video" : "frames",
+      ...(sourceVideoUrl ? { videoUrl: sourceVideoUrl } : {}),
+    },
+  });
+  const blob = new Blob([JSON.stringify(boardcast, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `palworld-boardcast-${Date.now()}.json`;
   a.click();
 });
 

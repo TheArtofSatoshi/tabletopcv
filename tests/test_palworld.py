@@ -519,6 +519,89 @@ def test_palworld_stream_matchers_respect_pack_v1_limits():
         assert len(matcher) >= 4
 
 
+def test_boardcast_fork_codec_and_turn_segmentation(tmp_path: Path):
+    from cardvision.palworld.boardcast import (
+        build_boardcast_from_records,
+        decode_boardcast_fork_code,
+        encode_boardcast_fork_code,
+        encode_pwc_deck_code,
+    )
+
+    payload = {
+        "v": 1,
+        "t": 4,
+        "a": 0,
+        "n": 0,
+        "src": "CwfKePkDAHA@420",
+        "p": [
+            {"name": "P1", "life": 9, "pals": [["EBP01-011", 0, 0]], "structs": [], "souls": [3, 1]},
+            {"name": "P2", "life": 8, "pals": [["EBP01-015", 1, 0]], "structs": [], "souls": [2, 2]},
+        ],
+    }
+    code = encode_boardcast_fork_code(payload)
+    assert code.startswith("PWCF.")
+    assert decode_boardcast_fork_code(code) == payload
+    # Corrupted last char fails checksum.
+    bad = code[:-1] + ("A" if code[-1] != "A" else "B")
+    assert decode_boardcast_fork_code(bad) is None
+
+    pwc = encode_pwc_deck_code(["EBP01-011", "EBP01-011"], ["ESOUL-001"], {"name": "Test", "region": "en"})
+    assert pwc.startswith("PWC.")
+
+    sets, cards, printings = _sample_seeds()
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-boardcast.json")
+
+    records = [
+        {
+            "t": 0.0,
+            "analysisW": 1000,
+            "analysisH": 1000,
+            "boardGraph": {
+                "tracks": [
+                    {"trackId": "T1", "state": "VISIBLE", "box": [300, 600, 80, 110], "lockedCardId": "EBP01-011"},
+                    {"trackId": "T2", "state": "VISIBLE", "box": [300, 850, 80, 110], "lockedCardId": "ESOUL-001"},
+                ]
+            },
+        },
+        {
+            "t": 20.0,
+            "analysisW": 1000,
+            "analysisH": 1000,
+            "boardGraph": {
+                "tracks": [
+                    {"trackId": "T1", "state": "VISIBLE", "box": [300, 600, 110, 80], "lockedCardId": "EBP01-011"},
+                    {"trackId": "T2", "state": "VISIBLE", "box": [300, 850, 80, 110], "lockedCardId": "ESOUL-001"},
+                    {"trackId": "T3", "state": "VISIBLE", "box": [500, 350, 110, 80], "lockedCardId": "EBP01-015"},
+                    {"trackId": "T4", "state": "VISIBLE", "box": [500, 100, 80, 110], "lockedCardId": "ESOUL-001"},
+                ]
+            },
+        },
+    ]
+    bc = build_boardcast_from_records(
+        records,
+        cat,
+        boardcast_id="demo-test",
+        title="Test Match",
+        youtube_id="CwfKePkDAHA",
+        p1_label="Alice",
+        p2_label="Bob",
+        min_turn_gap_sec=10.0,
+    )
+    assert bc["schemaVersion"] == 1
+    assert bc["kind"] == "palworld-boardcast"
+    assert len(bc["turns"]) == 2
+    assert bc["turns"][0]["activePlayer"] == "p1"
+    assert bc["turns"][1]["activePlayer"] == "p2"
+    assert bc["turns"][1]["forkP1Url"].startswith("https://palworldcenter.com/play/local?fork=PWCF.")
+    assert bc["turns"][1]["forkP2Url"].startswith("https://palworldcenter.com/play/local?fork=PWCF.")
+    # Verify forkP2Code swaps players so human seat 0 is Bob.
+    p2_fork = decode_boardcast_fork_code(bc["turns"][1]["forkP2Code"])
+    assert p2_fork is not None
+    assert p2_fork["p"][0]["name"] == "Bob"
+    assert p2_fork["a"] == 0
+
+
 def test_build_bank_supports_custom_views_count(tmp_path: Path):
     import numpy as np
     from PIL import Image

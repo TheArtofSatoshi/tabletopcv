@@ -20,6 +20,11 @@ import {
   type BoardGraphConfig,
 } from "@tabletopcv/core/experimental";
 
+import {
+  buildBoardcastFromSnapshots,
+  type BuildBoardcastOptions,
+  type PalworldBoardcastV1,
+} from "./boardcast.js";
 import type { PlayerInferredDeck } from "./deck-export.js";
 import {
   PalworldMatchTracker,
@@ -49,6 +54,7 @@ export interface PalworldVodConfig {
   readonly p1Label?: string;
   readonly p2Label?: string;
   readonly boardGraph?: Omit<BoardGraphConfig, "recordHistory">;
+  readonly boardcast?: Omit<BuildBoardcastOptions, "catalogMeta" | "p1Label" | "p2Label">;
 }
 
 export interface PalworldVodTimelineJson {
@@ -63,6 +69,7 @@ export interface PalworldVodTimelineJson {
     readonly p1: PlayerInferredDeck;
     readonly p2: PlayerInferredDeck;
   } | null;
+  readonly boardcast?: PalworldBoardcastV1;
 }
 
 export async function extractPalworldVodTimeline(
@@ -134,13 +141,22 @@ export async function extractPalworldVodTimeline(
       maxEventHistory: 2000,
     });
 
+    const snapshots: PalworldMatchSnapshot[] = [];
     let finalBoard: PalworldMatchSnapshot | null = null;
     for (let idx = 0; idx < frameDims.length; idx += 1) {
       const snaps = consolidated.get(idx) ?? [];
       consolidatedTracks[String(idx)] = snaps.map((s) => trackSnapshotToJson(s));
       const dim = frameDims[idx]!;
       finalBoard = replayTracker.updateFromTracks(dim.tSec, snaps, dim.w, dim.h);
+      snapshots.push(finalBoard);
     }
+
+    const boardcast = buildBoardcastFromSnapshots(snapshots, {
+      ...config.boardcast,
+      catalogMeta,
+      ...(config.p1Label !== undefined ? { p1Label: config.p1Label } : {}),
+      ...(config.p2Label !== undefined ? { p2Label: config.p2Label } : {}),
+    });
 
     return {
       schemaVersion: FRAME_EVIDENCE_SCHEMA_VERSION,
@@ -153,8 +169,22 @@ export async function extractPalworldVodTimeline(
       inferredDecks: finalBoard
         ? { p1: finalBoard.p1.inferredDeck, p2: finalBoard.p2.inferredDeck }
         : null,
+      boardcast,
     };
   } finally {
     await loaded.dispose();
   }
+}
+
+/**
+ * Convenience wrapper over `extractPalworldVodTimeline` that returns the segmented
+ * `PalworldBoardcastV1` replay JSON directly.
+ */
+export async function extractPalworldBoardcastVod(
+  frames: AsyncIterable<TimestampedFrame> | Iterable<TimestampedFrame>,
+  config: PalworldVodConfig,
+): Promise<PalworldBoardcastV1> {
+  const timeline = await extractPalworldVodTimeline(frames, config);
+  if (timeline.boardcast) return timeline.boardcast;
+  return buildBoardcastFromSnapshots([]);
 }

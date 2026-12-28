@@ -5,6 +5,19 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  BOARDCAST_KIND,
+  BOARDCAST_SCHEMA_VERSION,
+  buildBoardcastForkUrl,
+  buildBoardcastFromSnapshots,
+  buildTurnForkCodes,
+  decodeBoardcastForkCode,
+  encodeBoardcastForkCode,
+  FORK_CODE_PREFIX,
+  segmentBoardcastTurns,
+  type BoardcastForkPayloadV1,
+  type BoardcastTurnForkInput,
+} from "../../examples/palworld-tracker/boardcast.js";
+import {
   buildPalworldCenterImportUrl,
   DECK_CODE_PREFIX,
   decodePwcDeckCode,
@@ -12,7 +25,7 @@ import {
   formatPalworldDeckTextList,
   type PlayerInferredDeck,
 } from "../../examples/palworld-tracker/deck-export.js";
-import { PalworldMatchTracker } from "../../examples/palworld-tracker/match-tracker.js";
+import { PalworldMatchTracker, type PalworldMatchSnapshot } from "../../examples/palworld-tracker/match-tracker.js";
 import type { PalworldVodTimelineJson } from "../../examples/palworld-tracker/vod-timeline.js";
 import {
   buildPalworldZonePriors,
@@ -440,5 +453,381 @@ describe("PalworldCenter PWC portable deck code & text exporter", () => {
     );
     expect(withSouls).toBe("// Main Deck\n2x EBP01-009 Chillet\n\n// Soul Deck\n10x ESOUL-001 Soul");
     expect(formatPalworldDeckTextList([], [])).toBe("");
+  });
+});
+
+describe("Palworld Boardcast PWCF fork codec, turn segmentation, and replay builder", () => {
+  const BOARDCAST_CATALOG = {
+    game: "palworld",
+    cards: [
+      {
+        id: "ETD01-001",
+        name: "Grizzbolt – Rumbling Tank",
+        kind: "pal",
+        art: "ETD01-001.png",
+        extra: {
+          color: "Red",
+          cost: 7,
+          power: 1600,
+          strike: 4,
+          lucky: true,
+          elements: ["Electric"],
+          rulesText: "[On Deploy] Deal 600 damage to 1 opponent Pal.",
+          palworldCenterUrl: "https://palworldcenter.com/cards/ETD01-001",
+        },
+      },
+      {
+        id: "EBP01-009",
+        name: "Chillet",
+        kind: "pal",
+        art: "EBP01-009.png",
+        extra: {
+          color: "Blue",
+          cost: 3,
+          power: 800,
+          strike: 2,
+          elements: ["Ice", "Dragon"],
+          rulesText: "[On Deploy] Draw 1 card.",
+          palworldCenterUrl: "https://palworldcenter.com/cards/EBP01-009",
+        },
+      },
+      {
+        id: "EBP01-015",
+        name: "Mounted Machine Gun",
+        kind: "structure",
+        art: "EBP01-015.png",
+        extra: {
+          color: "Red",
+          cost: 4,
+          durability: 1000,
+          rulesText: "[Activate] Rest assigned Pal to deal 400 damage.",
+          palworldCenterUrl: "https://palworldcenter.com/cards/EBP01-015",
+        },
+      },
+      {
+        id: "EBP01-047",
+        name: "Pal Sphere",
+        kind: "event",
+        art: "EBP01-047.png",
+        extra: {
+          color: "Blue",
+          cost: 4,
+          quick: true,
+          rulesText: "[Quick] Return 1 Pal to its owner's hand.",
+          palworldCenterUrl: "https://palworldcenter.com/cards/EBP01-047",
+        },
+      },
+      {
+        id: "ESOUL-001",
+        name: "Soul",
+        kind: "soul",
+        art: "ESOUL-001.png",
+        extra: {
+          palworldCenterUrl: "https://palworldcenter.com/cards/ESOUL-001",
+        },
+      },
+    ],
+  };
+
+  it("round-trips PWCF fork payloads, verifies checksums, and rejects corrupted or invalid codes", () => {
+    const payload: BoardcastForkPayloadV1 = {
+      v: 1,
+      t: 4,
+      a: 0,
+      n: 1,
+      src: "CwfKePkDAHA@780",
+      p: [
+        {
+          name: "Ash – 火",
+          life: 8,
+          pals: [
+            ["ETD01-001", 0],
+            ["EBP01-009", 1, 300],
+          ],
+          structs: [["EBP01-015", 0, 200]],
+          gears: [["EBP01-099", 1]],
+          souls: [3, 2],
+          grave: ["EBP01-047"],
+          deck: [
+            ["ETD01-001", 2],
+            ["EBP01-009", 4],
+          ],
+        },
+        {
+          name: "Zoe",
+          life: 10,
+          pals: [["EBP01-009", 1]],
+          structs: [],
+          souls: [1, 3],
+        },
+      ],
+    };
+
+    const code = encodeBoardcastForkCode(payload);
+    expect(code.startsWith(FORK_CODE_PREFIX)).toBe(true);
+    expect(code).not.toMatch(/[+/=]/);
+    // Byte-for-byte parity with `cardvision/palworld/boardcast.py:encode_boardcast_fork_code`.
+    expect(code).toBe(
+      "PWCF.eyJ2IjoxLCJ0Ijo0LCJhIjowLCJuIjoxLCJzcmMiOiJDd2ZLZVBrREFIQUA3ODAiLCJwIjpbeyJuYW1lIjoiQXNoIOKAkyDngasiLCJsaWZlIjo4LCJwYWxzIjpbWyJFVEQwMS0wMDEiLDBdLFsiRUJQMDEtMDA5IiwxLDMwMF1dLCJzdHJ1Y3RzIjpbWyJFQlAwMS0wMTUiLDAsMjAwXV0sImdlYXJzIjpbWyJFQlAwMS0wOTkiLDFdXSwic291bHMiOlszLDJdLCJncmF2ZSI6WyJFQlAwMS0wNDciXSwiZGVjayI6W1siRVREMDEtMDAxIiwyXSxbIkVCUDAxLTAwOSIsNF1dfSx7Im5hbWUiOiJab2UiLCJsaWZlIjoxMCwicGFscyI6W1siRUJQMDEtMDA5IiwxXV0sInN0cnVjdHMiOltdLCJzb3VscyI6WzEsM119XX3f",
+    );
+
+    // Case-insensitive prefix and whitespace stripping on decode.
+    const spaced = `  pwcf.${code.slice(5, 25)}\n  ${code.slice(25)} `;
+    expect(decodeBoardcastForkCode(spaced)).toEqual(payload);
+
+    // URL builder normalizes trailing slash and carries exact PWCF code.
+    const forkUrl = buildBoardcastForkUrl(payload, "https://palworldcenter.com/");
+    expect(forkUrl).toBe(`https://palworldcenter.com/play/local?fork=${code}`);
+
+    // Tampered checksum / payload byte must be rejected.
+    const lastChar = code.at(-1)!;
+    const tampered = code.slice(0, -1) + (lastChar === "A" ? "B" : "A");
+    expect(decodeBoardcastForkCode(tampered)).toBeNull();
+    expect(decodeBoardcastForkCode("PWC." + code.slice(5))).toBeNull();
+    expect(decodeBoardcastForkCode("PWCF.")).toBeNull();
+    expect(decodeBoardcastForkCode("PWCF.!!!")).toBeNull();
+
+    // Valid checksum but invalid schema version `v: 2` or `t: 0` or `a: 2` or wrong `p` length must fail.
+    const makeRawCode = (obj: unknown): string => {
+      const bytes = new TextEncoder().encode(JSON.stringify(obj));
+      let chk = 0;
+      for (const b of bytes) chk = (chk + b) & 0xff;
+      const framed = new Uint8Array(bytes.length + 1);
+      framed.set(bytes, 0);
+      framed[bytes.length] = chk;
+      let bin = "";
+      for (const b of framed) bin += String.fromCharCode(b);
+      return "PWCF." + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    };
+    expect(decodeBoardcastForkCode(makeRawCode({ ...payload, v: 2 }))).toBeNull();
+    expect(decodeBoardcastForkCode(makeRawCode({ ...payload, t: 0 }))).toBeNull();
+    expect(decodeBoardcastForkCode(makeRawCode({ ...payload, a: 2 }))).toBeNull();
+    expect(decodeBoardcastForkCode(makeRawCode({ ...payload, p: [payload.p[0]] }))).toBeNull();
+  });
+
+  it("swaps player seats and flips active player in buildTurnForkCodes so seat 0 is always the human", () => {
+    const turnInput: BoardcastTurnForkInput = {
+      turnNumber: 3,
+      activePlayer: "p2",
+      timeOfDay: "night",
+      p1: {
+        label: "Ash",
+        life: 9,
+        deckRemaining: 41,
+        pals: [{ cardId: "ETD01-001", name: "Grizzbolt", orientation: "stand", power: 1600, strike: 4 }],
+        structures: [{ cardId: "EBP01-015", name: "Mounted Machine Gun", orientation: "stand", durability: 1000 }],
+        gears: [],
+        souls: { total: 4, standing: 3, rested: 1 },
+        graveyardTop: "EBP01-047",
+        graveyardSeen: ["EBP01-047"],
+        totalPower: 1600,
+        standingStrike: 4,
+      },
+      p2: {
+        label: "Zoe",
+        life: 7,
+        deckRemaining: 39,
+        pals: [{ cardId: "EBP01-009", name: "Chillet", orientation: "rest", power: 800, strike: 2 }],
+        structures: [],
+        gears: [],
+        souls: { total: 3, standing: 1, rested: 2 },
+        graveyardTop: null,
+        graveyardSeen: [],
+        totalPower: 800,
+        standingStrike: 0,
+      },
+    };
+
+    const forks = buildTurnForkCodes(turnInput, "Ash", "Zoe", null, null, "CwfKePkDAHA@245");
+    expect(forks.forkP1Code.startsWith("PWCF.")).toBe(true);
+    expect(forks.forkP2Code.startsWith("PWCF.")).toBe(true);
+    expect(forks.forkP1Url).toBe(`https://palworldcenter.com/play/local?fork=${forks.forkP1Code}`);
+    expect(forks.forkP2Url).toBe(`https://palworldcenter.com/play/local?fork=${forks.forkP2Code}`);
+
+    const decodedP1 = decodeBoardcastForkCode(forks.forkP1Code);
+    const decodedP2 = decodeBoardcastForkCode(forks.forkP2Code);
+    expect(decodedP1).not.toBeNull();
+    expect(decodedP2).not.toBeNull();
+
+    // P1 perspective: seat 0 = Ash (P1), seat 1 = Zoe (P2), activePlayer = p2 => a = 1.
+    expect(decodedP1!.t).toBe(3);
+    expect(decodedP1!.a).toBe(1);
+    expect(decodedP1!.n).toBe(1);
+    expect(decodedP1!.src).toBe("CwfKePkDAHA@245");
+    expect(decodedP1!.p[0].name).toBe("Ash");
+    expect(decodedP1!.p[0].pals).toEqual([["ETD01-001", 0]]);
+    expect(decodedP1!.p[1].name).toBe("Zoe");
+    expect(decodedP1!.p[1].pals).toEqual([["EBP01-009", 1]]);
+
+    // P2 perspective: seat 0 = Zoe (P2), seat 1 = Ash (P1), activePlayer = p2 => a = 0!
+    expect(decodedP2!.t).toBe(3);
+    expect(decodedP2!.a).toBe(0);
+    expect(decodedP2!.n).toBe(1);
+    expect(decodedP2!.src).toBe("CwfKePkDAHA@245");
+    expect(decodedP2!.p[0].name).toBe("Zoe");
+    expect(decodedP2!.p[0].pals).toEqual([["EBP01-009", 1]]);
+    expect(decodedP2!.p[0].souls).toEqual([1, 2]);
+    expect(decodedP2!.p[1].name).toBe("Ash");
+    expect(decodedP2!.p[1].pals).toEqual([["ETD01-001", 0]]);
+    expect(decodedP2!.p[1].souls).toEqual([3, 1]);
+  });
+
+  it("segments turns via Soul growth & stand-up refresh, debounces flickers, and annotates effects/combat", () => {
+    const meta = extractPalworldCatalogMeta(BOARDCAST_CATALOG);
+    const tracker = new PalworldMatchTracker({ catalogMeta: meta, p1Label: "Ash", p2Label: "Zoe" });
+    const snapshots: PalworldMatchSnapshot[] = [];
+
+    const step = (tSec: number, tracks: readonly TrackSnapshot[]) => {
+      snapshots.push(tracker.updateFromTracks(tSec, tracks, 1000, 1000));
+    };
+
+    // t=0: Empty table before Turn 1 starts (skipped as Turn 1 begins on first card frame).
+    step(0, []);
+
+    // Turn 1 (P1 active, t=5..9): P1 deploys Grizzbolt (stand) + 1 Soul, then rests Grizzbolt (unassigned -> attack_or_rest).
+    step(5, [
+      makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 72, 100]),
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+    ]);
+    step(8, [
+      makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 100, 72]), // rested
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+    ]);
+
+    // t=10 (dt=5s < 8s minTurnGapSec): noisy P2 Soul flicker inside Turn 1 must be debounced.
+    step(10, [
+      makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 100, 72]),
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p2-s-noise", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+    ]);
+    step(11, [
+      makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 100, 72]),
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+    ]);
+
+    // Turn 2 (P2 active, t=16..20): P2 Soul grows + P2 deploys Chillet -> rests Chillet -> P1 Grizzbolt leaves Base (ko_or_left).
+    step(16, [
+      makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 100, 72]),
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+      makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 72, 100]),
+    ]);
+    step(18, [
+      makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 100, 72]),
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+      makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 100, 72]), // P2 rests Chillet
+    ]);
+    step(19, [
+      // P1 Grizzbolt leaves Base right after P2 Chillet attacked/rested!
+      makeSnap("p1-c2", "EBP01-009", "Chillet", [340, 560, 100, 72]), // rested P1 Pal waiting to stand on T3
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+      makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 100, 72]),
+    ]);
+
+    // t=25 (dt=9s >= 8s) & t=26: 1-frame stand flicker on P1's Chillet immediately reverting to rest must NOT split Turn 3!
+    step(25, [
+      makeSnap("p1-c2", "EBP01-009", "Chillet", [340, 560, 72, 100]), // 1-frame stand glitch
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+      makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 100, 72]),
+    ]);
+    step(26, [
+      makeSnap("p1-c2", "EBP01-009", "Chillet", [340, 560, 100, 72]), // immediately back to rest
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+      makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 100, 72]),
+    ]);
+
+    // Turn 3 (P1 active, t=30..34): P1 stands up rested Chillet (genuine stand-up refresh) & adds 2nd Soul.
+    step(30, [
+      makeSnap("p1-c2", "EBP01-009", "Chillet", [340, 560, 72, 100]), // genuinely standing
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p1-s2", "ESOUL-001", "Soul", [200, 820, 64, 90]),
+      makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+      makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 100, 72]),
+    ]);
+    step(34, [
+      makeSnap("p1-c2", "EBP01-009", "Chillet", [340, 560, 72, 100]),
+      makeSnap("p1-st1", "EBP01-015", "Mounted Machine Gun", [360, 580, 100, 72]),
+      makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]),
+      makeSnap("p1-s2", "ESOUL-001", "Soul", [200, 820, 64, 90]),
+      makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]),
+      makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 100, 72]),
+    ]);
+
+    const turns = segmentBoardcastTurns(snapshots, {
+      catalogMeta: meta,
+      p1Label: "Ash",
+      p2Label: "Zoe",
+      minTurnGapSec: 8,
+    });
+
+    expect(turns).toHaveLength(3);
+    expect(turns.map((t) => [t.turnNumber, t.activePlayer, t.tStartSec])).toEqual([
+      [1, "p1", 5],
+      [2, "p2", 16],
+      [3, "p1", 30],
+    ]);
+
+    // Turn 1: [On Deploy] effectText attached on Grizzbolt deploy, and attack_or_rest note on unassigned Pal rest.
+    const t1Deploy = turns[0]!.events.find((e) => e.kind === "pal_deployed" && e.cardId === "ETD01-001");
+    expect(t1Deploy?.effectText).toContain("[On Deploy]");
+    const t1Rest = turns[0]!.events.find((e) => e.kind === "card_rested" && e.cardId === "ETD01-001");
+    expect(t1Rest?.note).toBe("attack_or_rest");
+
+    // Turn 2: P2 Chillet deploy has effectText, rest has attack_or_rest, and P1 Grizzbolt leaving gets ko_or_left.
+    const t2Deploy = turns[1]!.events.find((e) => e.kind === "pal_deployed" && e.cardId === "EBP01-009");
+    expect(t2Deploy?.effectText).toBe("[On Deploy] Draw 1 card.");
+    const t2Left = turns[1]!.events.find((e) => e.kind === "card_left_board" && e.cardId === "ETD01-001");
+    expect(t2Left?.note).toBe("ko_or_left");
+
+    // Turn 3: Structure assignment is preserved on BoardcastSideBoard.
+    expect(turns[2]!.p1.pals[0]?.assignedTo).toBe("EBP01-015");
+
+    // End-to-end buildBoardcastFromSnapshots check.
+    const boardcast = buildBoardcastFromSnapshots(snapshots, {
+      id: "tokyo-gp-r3",
+      title: "Ash vs Zoe — Feature Match",
+      event: "Tokyo Grand Prix",
+      p1Label: "Ash",
+      p2Label: "Zoe",
+      catalogMeta: meta,
+      source: { type: "youtube", youtubeId: "CwfKePkDAHA", sampleEverySec: 1 },
+    });
+
+    expect(boardcast.schemaVersion).toBe(BOARDCAST_SCHEMA_VERSION);
+    expect(boardcast.kind).toBe(BOARDCAST_KIND);
+    expect(boardcast.id).toBe("tokyo-gp-r3");
+    expect(boardcast.title).toBe("Ash vs Zoe — Feature Match");
+    expect(boardcast.event).toBe("Tokyo Grand Prix");
+    expect(boardcast.source).toEqual({
+      type: "youtube",
+      youtubeId: "CwfKePkDAHA",
+      durationSec: 34,
+      sampleEverySec: 1,
+    });
+    expect(boardcast.players).toEqual({ p1: "Ash", p2: "Zoe" });
+    expect(boardcast.turns).toHaveLength(3);
+    expect(boardcast.events.length).toBeGreaterThan(0);
+    expect(boardcast.inferredDecks.p1.pwcCode?.startsWith("PWC.")).toBe(true);
+    expect(boardcast.inferredDecks.p2.pwcCode?.startsWith("PWC.")).toBe(true);
+    expect(boardcast.cards["ETD01-001"]?.name).toBe("Grizzbolt – Rumbling Tank");
+    expect(boardcast.cards["EBP01-015"]?.durability).toBe(1000);
+
+    for (const turn of boardcast.turns) {
+      expect(turn.forkP1Url).toBe(`https://palworldcenter.com/play/local?fork=${turn.forkP1Code}`);
+      expect(turn.forkP2Url).toBe(`https://palworldcenter.com/play/local?fork=${turn.forkP2Code}`);
+      const fp1 = decodeBoardcastForkCode(turn.forkP1Code);
+      const fp2 = decodeBoardcastForkCode(turn.forkP2Code);
+      expect(fp1?.t).toBe(turn.turnNumber);
+      expect(fp2?.t).toBe(turn.turnNumber);
+      expect(fp1?.src?.startsWith("CwfKePkDAHA@")).toBe(true);
+      expect(fp1?.a).toBe(turn.activePlayer === "p1" ? 0 : 1);
+      expect(fp2?.a).toBe(turn.activePlayer === "p2" ? 0 : 1);
+      expect(fp1?.p[0].name).toBe("Ash");
+      expect(fp2?.p[0].name).toBe("Zoe");
+    }
   });
 });

@@ -127,6 +127,7 @@ body.obs-transparent .stage-wrap {
 .btn-accent { background: #0369a1; border-color: rgba(56, 189, 248, 0.45); }
 .btn-accent:hover { background: #0284c7; }
 .btn-file { cursor: pointer; }
+.btn-link { text-decoration: none; }
 
 .layout {
   display: grid;
