@@ -30,6 +30,13 @@ DECK_CODE_PREFIX = "PWC."
 FORK_CODE_PREFIX = "PWCF."
 DECK_CODE_VERSION = 0x01
 PALWORLD_DEFAULT_HOMEPAGE = "https://palworldcenter.com"
+_PALWORLD_DECK_COLORS = frozenset({"Red", "Blue", "Green", "Purple"})
+_PRIOR_HIGH_CONF = 0.78
+_PRIOR_SUPPRESS_CONF = 0.72
+_PRIOR_COLOR_BOOST = 0.04
+_PRIOR_POOL_BOOST = 0.05
+_PRIOR_RESCORE_MARGIN = 0.02
+_PRIOR_MIN_COLORED_EVIDENCE = 4
 
 # Default two-player overhead layout matching examples/palworld-tracker/zones.ts.
 DEFAULT_ZONES: dict[str, dict[str, tuple[float, float, float, float]]] = {
@@ -261,6 +268,42 @@ def classify_orientation(
     return "rest" if ratio > 1.08 else "stand"
 
 
+def _resolve_canonical_id(catalog: Catalog, card_id: str, canonical_ids: bool = True) -> str:
+    """Resolve alternate/JP/promo printing IDs to their canonical base ID in ``catalog``."""
+    if not canonical_ids or card_id not in catalog:
+        return card_id
+    seen: set[str] = set()
+    cur = card_id
+    while cur in catalog and cur not in seen:
+        seen.add(cur)
+        po = catalog.card(cur).printing_of
+        if po and po in catalog:
+            cur = po
+        else:
+            break
+    return cur
+
+
+def _card_color(catalog: Catalog, card_id: str) -> str | None:
+    """Return a card's color string from ``extra.color`` (falling back to facets or base printing)."""
+    if card_id not in catalog:
+        return None
+    card = catalog.card(card_id)
+    ex = card.extra or {}
+    color = ex.get("color")
+    if isinstance(color, str) and color:
+        return color
+    facet_colors = card.facets.get("color")
+    if facet_colors and isinstance(facet_colors[0], str) and facet_colors[0]:
+        return facet_colors[0]
+    if card.printing_of and card.printing_of in catalog:
+        base_ex = catalog.card(card.printing_of).extra or {}
+        base_color = base_ex.get("color")
+        if isinstance(base_color, str) and base_color:
+            return base_color
+    return None
+
+
 def _card_meta_dict(catalog: Catalog, card_id: str) -> dict[str, Any]:
     if card_id in catalog:
         c = catalog.card(card_id)
@@ -270,7 +313,7 @@ def _card_meta_dict(catalog: Catalog, card_id: str) -> dict[str, Any]:
             "id": c.id,
             "name": c.name,
             "kind": kind if kind in {"pal", "structure", "gear", "event", "soul"} else "pal",
-            "color": ex.get("color"),
+            "color": _card_color(catalog, card_id),
             "cost": ex.get("cost"),
             "power": ex.get("power"),
             "durability": ex.get("durability"),
@@ -290,6 +333,160 @@ def _card_meta_dict(catalog: Catalog, card_id: str) -> dict[str, Any]:
         }
     is_soul = "SOUL" in card_id.upper()
     return {"id": card_id, "name": card_id, "kind": "soul" if is_soul else "pal"}
+
+
+def _extract_tracks_and_boxes(
+    rec: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Return ``(tracks, boxes_by_i)`` for a record, synthesizing tracks from accepted face boxes when needed."""
+    boxes_by_i: dict[int, dict[str, Any]] = {}
+    raw_boxes = rec.get("boxes") or []
+    for b_idx, b in enumerate(raw_boxes):
+        if isinstance(b, dict):
+            key = b.get("i", b_idx)
+            if isinstance(key, int):
+                boxes_by_i[key] = b
+
+    bg = rec.get("boardGraph") or {}
+    tracks = bg.get("tracks") or []
+    if not tracks and raw_boxes:
+        synthesized: list[dict[str, Any]] = []
+        for b_idx, b in enumerate(raw_boxes):
+            if not isinstance(b, dict):
+                continue
+            if b.get("class") == "face" and b.get("accepted"):
+                bi = b.get("i", b_idx)
+                conf = b.get("similarity") if b.get("similarity") is not None else b.get("confidence")
+                tr_doc: dict[str, Any] = {
+                    "trackId": f"B{bi}",
+                    "state": "VISIBLE",
+                    "box": b["box"],
+                    "quad": b.get("quad"),
+                    "lockedCardId": b.get("cardId") or b.get("topId"),
+                    "lockedName": b.get("name") or b.get("topName"),
+                    "detIndex": bi if isinstance(bi, int) else None,
+                }
+                if conf is not None:
+                    tr_doc["lockConfidence"] = conf
+                    tr_doc["rawConfidence"] = conf
+                if b.get("topK"):
+                    tr_doc["topK"] = b["topK"]
+                synthesized.append(tr_doc)
+        tracks = synthesized
+    return tracks, boxes_by_i
+
+
+def _track_confidence(tr: dict[str, Any], box_ref: dict[str, Any] | None = None) -> float | None:
+    vals: list[float] = []
+    for key in ("lockConfidence", "rawConfidence", "confidence", "similarity"):
+        raw = tr.get(key)
+        if raw is not None:
+            try:
+                vals.append(float(raw))
+            except (TypeError, ValueError):
+                pass
+    if not vals and box_ref is not None:
+        for key in ("similarity", "confidence"):
+            raw = box_ref.get(key)
+            if raw is not None:
+                try:
+                    vals.append(float(raw))
+                except (TypeError, ValueError):
+                    pass
+    return max(vals) if vals else None
+
+
+def _track_topk(
+    tr: dict[str, Any],
+    boxes_by_i: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    direct = tr.get("topK")
+    if isinstance(direct, list) and direct:
+        return direct
+    det_idx = tr.get("detIndex")
+    if isinstance(det_idx, int):
+        bx = boxes_by_i.get(det_idx)
+        if bx is not None:
+            btk = bx.get("topK")
+            if isinstance(btk, list) and btk:
+                return btk
+    return None
+
+
+def _infer_side_priors(
+    records: list[dict[str, Any]],
+    catalog: Catalog,
+    split: str,
+    *,
+    canonical_ids: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Pass 1 zero-input prior: infer each side's top 1–2 Palworld deck colors and high-confidence card pool."""
+    hi_colors: dict[str, Counter[str]] = {"p1": Counter(), "p2": Counter()}
+    pool: dict[str, set[str]] = {"p1": set(), "p2": set()}
+    card_counts: dict[str, Counter[str]] = {"p1": Counter(), "p2": Counter()}
+
+    for rec in records:
+        fw = float(rec.get("analysisW") or rec.get("frameW") or 1280)
+        fh = float(rec.get("analysisH") or rec.get("frameH") or 720)
+        tracks, boxes_by_i = _extract_tracks_and_boxes(rec)
+        for tr in tracks:
+            if tr.get("state") not in ("VISIBLE", "OCCLUDED_BY", "MOVING"):
+                continue
+            if tr.get("cls") == 2:
+                continue
+            raw_cid = tr.get("lockedCardId") or (tr.get("rawTopId") if tr.get("rawAccepted") else None)
+            if not raw_cid:
+                continue
+            cid = _resolve_canonical_id(catalog, str(raw_cid), canonical_ids)
+            box = tr.get("box") or [0, 0, 1, 1]
+            nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
+            ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
+            side, _ = classify_table_zone(nx, ny, split=split)
+            card_counts[side][cid] += 1
+
+            det_idx = tr.get("detIndex")
+            box_ref = boxes_by_i.get(det_idx) if isinstance(det_idx, int) else None
+            conf = _track_confidence(tr, box_ref)
+            if conf is not None and conf >= _PRIOR_HIGH_CONF:
+                pool[side].add(cid)
+                col = _card_color(catalog, cid)
+                if col in _PALWORLD_DECK_COLORS:
+                    hi_colors[side][col] += 1
+
+    out: dict[str, dict[str, Any]] = {}
+    for side in ("p1", "p2"):
+        colored_count = sum(hi_colors[side].values())
+        mc = hi_colors[side].most_common(2)
+        if not mc:
+            colors: list[str] = []
+        elif len(mc) == 1:
+            colors = [mc[0][0]]
+        else:
+            min_second = max(2, int(mc[0][1] * 0.02))
+            colors = [mc[0][0]] + ([mc[1][0]] if mc[1][1] >= min_second else [])
+        out[side] = {
+            "colors": colors,
+            "coloredCount": colored_count,
+            "strong": colored_count >= _PRIOR_MIN_COLORED_EVIDENCE and len(colors) > 0,
+            "pool": pool[side],
+            "cardCounts": card_counts[side],
+        }
+    return out
+
+
+def _compact_step_side(side_board: dict[str, Any]) -> dict[str, Any]:
+    """Strip redundant ``label`` and ``graveyardSeen`` fields from a step side snapshot."""
+    return {
+        "life": side_board["life"],
+        "deckRemaining": side_board["deckRemaining"],
+        "pals": side_board["pals"],
+        "structures": side_board["structures"],
+        "gears": side_board["gears"],
+        "souls": side_board["souls"],
+        "graveyardTop": side_board["graveyardTop"],
+        "totalPower": side_board["totalPower"],
+        "standingStrike": side_board["standingStrike"],
+    }
 
 
 def _build_inferred_deck(
@@ -529,9 +726,11 @@ def build_boardcast_from_records(
     p1_label: str = "Player 1",
     p2_label: str = "Player 2",
     split: str = "vertical",
-    min_turn_gap_sec: float = 12.0,
+    min_turn_gap_sec: float = 18.0,
     sample_every_sec: float | None = None,
     leave_grace_frames: int = 2,
+    canonical_ids: bool = True,
+    auto_prior: bool = True,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> dict[str, Any]:
     """Convert ``tabletopcv infer --board-graph`` frame records into ``PalworldBoardcastV1``."""
@@ -539,6 +738,7 @@ def build_boardcast_from_records(
         raise ValueError(f"split must be 'auto', 'vertical', or 'horizontal', got {split!r}")
     resolved_split = detect_table_split(records) if split == "auto" else split
     effective_grace = leave_grace_frames if (len(records) >= 4 and leave_grace_frames > 0) else 0
+    priors = _infer_side_priors(records, catalog, resolved_split, canonical_ids=canonical_ids)
 
     frame_times: list[float] = []
     raw_frames: list[list[dict[str, Any]]] = []
@@ -547,23 +747,7 @@ def build_boardcast_from_records(
         frame_times.append(t_sec)
         fw = float(rec.get("analysisW") or rec.get("frameW") or 1280)
         fh = float(rec.get("analysisH") or rec.get("frameH") or 720)
-        bg = rec.get("boardGraph") or {}
-        tracks = bg.get("tracks") or []
-
-        # Fallback to accepted face boxes if records came without boardGraph.
-        if not tracks and rec.get("boxes"):
-            tracks = [
-                {
-                    "trackId": f"B{b['i']}",
-                    "state": "VISIBLE",
-                    "box": b["box"],
-                    "quad": b.get("quad"),
-                    "lockedCardId": b.get("cardId"),
-                    "lockedName": b.get("name"),
-                }
-                for b in rec["boxes"]
-                if b.get("class") == "face" and b.get("accepted")
-            ]
+        tracks, boxes_by_i = _extract_tracks_and_boxes(rec)
 
         entries: list[dict[str, Any]] = []
         seen_tids_in_frame: set[str] = set()
@@ -571,20 +755,89 @@ def build_boardcast_from_records(
             state = tr.get("state")
             if state not in ("VISIBLE", "OCCLUDED_BY", "MOVING"):
                 continue
-            cid = tr.get("lockedCardId") or (tr.get("rawTopId") if tr.get("rawAccepted") else None)
-            if not cid:
+            if tr.get("cls") == 2:
+                continue
+            raw_cid = tr.get("lockedCardId") or (tr.get("rawTopId") if tr.get("rawAccepted") else None)
+            if not raw_cid:
                 continue
             tid = str(tr.get("trackId") or tr.get("id") or f"T{len(seen_tids_in_frame)}")
             if tid in seen_tids_in_frame:
                 continue
             seen_tids_in_frame.add(tid)
-            meta = _card_meta_dict(catalog, cid)
-            ident = catalog.identity_of(cid) if cid in catalog else cid
+
+            cid = _resolve_canonical_id(catalog, str(raw_cid), canonical_ids)
             box = tr.get("box") or [0, 0, 1, 1]
             quad = tr.get("quad")
             nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
             ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
             side, zone = classify_table_zone(nx, ny, split=resolved_split)
+
+            if auto_prior and priors[side]["strong"]:
+                det_idx = tr.get("detIndex")
+                box_ref = boxes_by_i.get(det_idx) if isinstance(det_idx, int) else None
+                conf = _track_confidence(tr, box_ref)
+                est_colors = set(priors[side]["colors"])
+                side_pool = priors[side]["pool"]
+                topk = _track_topk(tr, boxes_by_i)
+                if conf is not None and conf < _PRIOR_HIGH_CONF and topk:
+                    raw_col = _card_color(catalog, cid)
+                    raw_boost = (
+                        (_PRIOR_COLOR_BOOST if raw_col in est_colors else 0.0)
+                        + (_PRIOR_POOL_BOOST if cid in side_pool else 0.0)
+                    )
+                    raw_topk_sim = 0.0
+                    for cand in topk:
+                        if not isinstance(cand, dict):
+                            continue
+                        cand_raw = cand.get("cardId") or cand.get("id")
+                        if not cand_raw:
+                            continue
+                        if _resolve_canonical_id(catalog, str(cand_raw), canonical_ids) == cid:
+                            sim_val = cand.get("similarity") if cand.get("similarity") is not None else cand.get("score")
+                            if sim_val is not None:
+                                raw_topk_sim = max(raw_topk_sim, float(sim_val))
+                    base_score = max(conf, raw_topk_sim) + raw_boost
+                    best_cid: str | None = None
+                    best_score = base_score
+                    best_sim = conf
+                    for cand in topk:
+                        if not isinstance(cand, dict):
+                            continue
+                        cand_raw = cand.get("cardId") or cand.get("id")
+                        if not cand_raw:
+                            continue
+                        cand_id = _resolve_canonical_id(catalog, str(cand_raw), canonical_ids)
+                        if cand_id == cid:
+                            continue
+                        sim_val = cand.get("similarity") if cand.get("similarity") is not None else cand.get("score")
+                        if sim_val is None:
+                            continue
+                        cand_sim = float(sim_val)
+                        cand_col = _card_color(catalog, cand_id)
+                        cand_boost = (
+                            (_PRIOR_COLOR_BOOST if cand_col in est_colors else 0.0)
+                            + (_PRIOR_POOL_BOOST if cand_id in side_pool else 0.0)
+                        )
+                        cand_score = cand_sim + cand_boost
+                        if cand_score > best_score:
+                            best_score = cand_score
+                            best_cid = cand_id
+                            best_sim = cand_sim
+                    if best_cid is not None and best_score >= base_score + _PRIOR_RESCORE_MARGIN - 1e-9:
+                        cid = best_cid
+                        conf = max(conf, best_sim)
+
+                if conf is not None and conf < _PRIOR_SUPPRESS_CONF:
+                    cur_col = _card_color(catalog, cid)
+                    if (
+                        cur_col in _PALWORLD_DECK_COLORS
+                        and cur_col not in est_colors
+                        and priors[side]["cardCounts"].get(cid, 0) <= 2
+                    ):
+                        continue
+
+            meta = _card_meta_dict(catalog, cid)
+            ident = catalog.identity_of(cid) if cid in catalog else cid
             orient = classify_orientation(box, meta["kind"], quad)
             entries.append(
                 {
@@ -825,6 +1078,7 @@ def build_boardcast_from_records(
             "p1": frame_states[0]["p1"]["souls"]["total"],
             "p2": frame_states[0]["p2"]["souls"]["total"],
         }
+        life: dict[str, int] = {"p1": 10, "p2": 10}
 
         def _flush_turn(start_i: int, end_i: int, turn_num: int, active: str) -> None:
             seg = frame_states[start_i : end_i + 1]
@@ -845,10 +1099,12 @@ def build_boardcast_from_records(
                     tagged = {**ev, "turnNumber": turn_num}
                     raw_events_with_frame.append((tagged, fs))
 
-            # Enrich events with subEffects, Structure assignment targets, and combat/KO target arrows.
+            # Enrich events with subEffects, Structure assignment targets, combat/KO target arrows,
+            # and heuristic direct-strike Life decrements.
             turn_events: list[dict[str, Any]] = []
-            steps: list[dict[str, Any]] = []
+            step_candidates: list[tuple[int, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
             seen_step_keys: set[str] = set()
+            struck_in_turn: set[tuple[int, str]] = set()
             has_non_soul_ev = any(ev["kind"] != "soul_economy_changed" for ev, _ in raw_events_with_frame)
 
             for ev_idx, (ev, fs) in enumerate(raw_events_with_frame):
@@ -908,6 +1164,21 @@ def build_boardcast_from_records(
                             )
                             sub_effects.append(f"{later_ev.get('cardName') or later_cid} knocked out / left Base")
 
+                is_assigned = any(t["kind"] == "assign" for t in targets)
+                has_ko = any(t["kind"] == "ko" for t in targets)
+                if ev.get("note") == "attack_or_rest" and cid and not is_assigned and not has_ko:
+                    strike_key = (turn_num, cid)
+                    if strike_key not in struck_in_turn:
+                        struck_in_turn.add(strike_key)
+                        opp = "p2" if side == "p1" else "p1"
+                        meta = _card_meta_dict(catalog, cid)
+                        dmg = min(max(1, int(meta.get("strike") or 1)), 3)
+                        old_life = life[opp]
+                        new_life = max(1, old_life - dmg)
+                        life[opp] = new_life
+                        if new_life < old_life:
+                            sub_effects.append(f"Estimated direct strike (Life {old_life} → {new_life})")
+
                 enriched = {
                     **ev,
                     **({"targets": targets} if targets else {}),
@@ -919,26 +1190,60 @@ def build_boardcast_from_records(
                 if has_non_soul_ev and enriched["kind"] == "soul_economy_changed":
                     continue
                 step_key = f"{fs['tSec']}:{enriched['kind']}:{cid or ''}"
-                if step_key not in seen_step_keys and len(steps) < 16:
+                if step_key not in seen_step_keys:
                     seen_step_keys.add(step_key)
-                    step_doc: dict[str, Any] = {
-                        "stepIndex": len(steps),
-                        "tSec": enriched["tSec"],
-                        "side": side,
-                        "headline": enriched["summary"],
-                        "eventIndex": ev_idx,
-                        "actingCardId": cid,
-                        "actingSide": side,
-                        "p1": fs["p1"],
-                        "p2": fs["p2"],
-                    }
-                    if targets:
-                        step_doc["targets"] = targets
-                    if sub_effects:
-                        step_doc["subEffects"] = sub_effects
-                    if enriched.get("casterNote"):
-                        step_doc["casterNote"] = str(enriched["casterNote"])
-                    steps.append(step_doc)
+                    step_candidates.append(
+                        (
+                            ev_idx,
+                            enriched,
+                            {**fs["p1"], "life": life["p1"]},
+                            {**fs["p2"], "life": life["p2"]},
+                        )
+                    )
+
+            turn_p1 = {**best["p1"], "life": life["p1"]}
+            turn_p2 = {**best["p2"], "life": life["p2"]}
+            turn_p1_compact = _compact_step_side(turn_p1)
+            turn_p2_compact = _compact_step_side(turn_p2)
+
+            steps: list[dict[str, Any]] = []
+            prev_step_sig: tuple[Any, ...] | None = None
+            for ev_idx, enriched, raw_p1, raw_p2 in step_candidates:
+                if len(steps) >= 16:
+                    break
+                c_p1 = _compact_step_side(raw_p1)
+                c_p2 = _compact_step_side(raw_p2)
+                emit_p1 = None if c_p1 == turn_p1_compact else c_p1
+                emit_p2 = None if c_p2 == turn_p2_compact else c_p2
+                step_sig = (
+                    enriched.get("cardId"),
+                    enriched.get("targets"),
+                    emit_p1,
+                    emit_p2,
+                )
+                if step_sig == prev_step_sig:
+                    continue
+                prev_step_sig = step_sig
+                step_doc: dict[str, Any] = {
+                    "stepIndex": len(steps),
+                    "tSec": enriched["tSec"],
+                    "side": enriched["side"],
+                    "headline": enriched["summary"],
+                    "eventIndex": ev_idx,
+                    "actingCardId": enriched.get("cardId"),
+                    "actingSide": enriched["side"],
+                }
+                if emit_p1 is not None:
+                    step_doc["p1"] = emit_p1
+                if emit_p2 is not None:
+                    step_doc["p2"] = emit_p2
+                if enriched.get("targets"):
+                    step_doc["targets"] = enriched["targets"]
+                if enriched.get("subEffects"):
+                    step_doc["subEffects"] = enriched["subEffects"]
+                if enriched.get("casterNote"):
+                    step_doc["casterNote"] = str(enriched["casterNote"])
+                steps.append(step_doc)
 
             featured_card_ids: list[str] = []
 
@@ -953,18 +1258,18 @@ def build_boardcast_from_records(
                 if ev["kind"] in ("pal_deployed", "structure_built", "event_cast") or ev.get("note") == "attack_or_rest":
                     _add_featured(ev.get("cardId"))
             other_side = "p2" if active == "p1" else "p1"
-            for pal in best[active]["pals"]:
+            for pal in turn_p1["pals"] if active == "p1" else turn_p2["pals"]:
                 _add_featured(pal["cardId"])
-            for st in best[active]["structures"]:
+            for st in turn_p1["structures"] if active == "p1" else turn_p2["structures"]:
                 _add_featured(st["cardId"])
-            for pal in best[other_side]["pals"]:
+            for pal in turn_p2["pals"] if other_side == "p2" else turn_p1["pals"]:
                 _add_featured(pal["cardId"])
 
             t_start = seg[0]["tSec"]
             t_end = seg[-1]["tSec"]
             src_tag = f"{youtube_id or boardcast_id}@{int(best['tSec'])}"
-            p1_c = _side_to_fork_compact(best["p1"], inferred_p1)
-            p2_c = _side_to_fork_compact(best["p2"], inferred_p2)
+            p1_c = _side_to_fork_compact(turn_p1, inferred_p1)
+            p2_c = _side_to_fork_compact(turn_p2, inferred_p2)
 
             p1_payload = {"v": 1, "t": turn_num, "a": 0 if active == "p1" else 1, "n": 0, "src": src_tag, "p": [p1_c, p2_c]}
             p2_payload = {"v": 1, "t": turn_num, "a": 0 if active == "p2" else 1, "n": 0, "src": src_tag, "p": [p2_c, p1_c]}
@@ -978,8 +1283,8 @@ def build_boardcast_from_records(
                 "tEndSec": t_end,
                 "snapshotSec": best["tSec"],
                 "timeOfDay": "day",
-                "p1": best["p1"],
-                "p2": best["p2"],
+                "p1": turn_p1,
+                "p2": turn_p2,
                 "events": turn_events,
                 "forkP1Code": fork_p1_code,
                 "forkP2Code": fork_p2_code,
@@ -992,6 +1297,9 @@ def build_boardcast_from_records(
                 turn_doc["featuredCardIds"] = featured_card_ids
             turns.append(turn_doc)
 
+        use_composite_turn_scoring = len(frame_states) >= 10
+        long_gap_sec = max(min_turn_gap_sec * 2.2, 42.0)
+
         for idx in range(1, len(frame_states)):
             fs = frame_states[idx]
             dt = fs["tSec"] - last_turn_t
@@ -1000,10 +1308,24 @@ def build_boardcast_from_records(
                 ev["side"] == other and ev["kind"] in ("pal_deployed", "structure_built", "event_cast")
                 for ev in fs["events"]
             )
-            other_stood = fs["stoodBySide"].get(other, 0) >= 1
+            other_stood_count = int(fs["stoodBySide"].get(other, 0))
             other_soul_grew = fs[other]["souls"]["total"] > prev_soul_total[other]
 
-            if dt >= min_turn_gap_sec and (other_stood or other_soul_grew or other_deployed):
+            if use_composite_turn_scoring:
+                evidence = (
+                    (2 if other_soul_grew else 0)
+                    + (2 if other_stood_count >= 2 else (1 if other_stood_count == 1 else 0))
+                    + (1 if other_deployed else 0)
+                )
+                should_switch = (dt >= min_turn_gap_sec and evidence >= 2) or (
+                    dt >= long_gap_sec and evidence >= 1
+                )
+            else:
+                should_switch = dt >= min_turn_gap_sec and (
+                    other_stood_count >= 1 or other_soul_grew or other_deployed
+                )
+
+            if should_switch:
                 _flush_turn(turn_start_idx, idx - 1, current_turn, active_player)
                 current_turn += 1
                 active_player = other
@@ -1035,6 +1357,10 @@ def build_boardcast_from_records(
         **({"event": event_name} if event_name else {}),
         "source": source_doc,
         "players": {"p1": p1_label, "p2": p2_label},
+        "deckColors": {
+            "p1": list(priors["p1"]["colors"]),
+            "p2": list(priors["p2"]["colors"]),
+        },
         "turns": turns,
         "events": all_events,
         "inferredDecks": {"p1": inferred_p1, "p2": inferred_p2},
@@ -1065,9 +1391,11 @@ def generate_boardcast_from_jsonl(
     p1_label: str = "Player 1",
     p2_label: str = "Player 2",
     split: str = "vertical",
-    min_turn_gap_sec: float = 12.0,
+    min_turn_gap_sec: float = 18.0,
     sample_every_sec: float | None = None,
     leave_grace_frames: int = 2,
+    canonical_ids: bool = True,
+    auto_prior: bool = True,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> BoardcastBuildSummary:
     """Build and write a ``PalworldBoardcastV1`` JSON file from ``tabletopcv infer --board-graph`` JSONL."""
@@ -1094,6 +1422,8 @@ def generate_boardcast_from_jsonl(
         min_turn_gap_sec=min_turn_gap_sec,
         sample_every_sec=sample_every_sec,
         leave_grace_frames=leave_grace_frames,
+        canonical_ids=canonical_ids,
+        auto_prior=auto_prior,
         homepage=homepage,
     )
     out_resolved = out_path.resolve()

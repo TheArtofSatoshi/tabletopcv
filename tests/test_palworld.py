@@ -735,7 +735,8 @@ def test_detect_table_split_horizontal_and_vertical():
     assert len(bc_h["turns"][0]["p2"]["pals"]) > 0
 
 
-def test_ingest_youtube_id_parser_and_cli_registration(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_ingest_youtube_id_parser_and_cli_registration(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    from cardvision.palworld import ingest as ingest_mod
     from cardvision.palworld.ingest import extract_youtube_id, stamp_infer_timestamps
 
     assert extract_youtube_id("https://www.youtube.com/watch?v=CwfKePkDAHA") == "CwfKePkDAHA"
@@ -757,16 +758,40 @@ def test_ingest_youtube_id_parser_and_cli_registration(tmp_path: Path, capsys: p
     recs = [json.loads(line) for line in stamped.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [r["t"] for r in recs] == [0.0, 8.0, 16.0]
 
-    # Verify CLI registration and --help output for `tabletopcv palworld ingest`.
+    # Verify `_run_infer_bidirectional` passes `--top-k 5` for 2-pass color/pool rescoring.
+    captured_cmds: list[list[str]] = []
+
+    class _Proc:
+        returncode = 0
+        stderr = ""
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(list(cmd))
+        return _Proc()
+
+    monkeypatch.setattr(ingest_mod.subprocess, "run", _fake_run)
+    ingest_mod._run_infer_bidirectional(tmp_path, tmp_path / "release.json", tmp_path / "out.jsonl")
+    assert len(captured_cmds) == 1
+    assert "--top-k" in captured_cmds[0]
+    assert captured_cmds[0][captured_cmds[0].index("--top-k") + 1] == "5"
+
+    # Verify CLI registration and --help output for `tabletopcv palworld ingest` and `boardcast`.
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["palworld", "ingest", "--help"])
     assert excinfo.value.code == 0
-    help_text = capsys.readouterr().out
+    help_text = " ".join(capsys.readouterr().out.split())
     assert "--release" in help_text
     assert "--every" in help_text
     assert "--split" in help_text
     assert "--exclude-rect" in help_text
     assert "--workdir" in help_text
+    assert "default: 20" in help_text
+
+    with pytest.raises(SystemExit) as excinfo2:
+        cli.main(["palworld", "boardcast", "--help"])
+    assert excinfo2.value.code == 0
+    bc_help_text = " ".join(capsys.readouterr().out.split())
+    assert "default: 18" in bc_help_text
 
 
 def test_build_bank_supports_custom_views_count(tmp_path: Path):
@@ -808,4 +833,441 @@ def test_build_bank_supports_custom_views_count(tmp_path: Path):
     res = build_bank(cat, art_dir, _DummySession(), model="dummy", views=1)
     assert res.bank["views"] == 1
     assert res.bank["entryCount"] == 1
+
+
+def test_boardcast_canonical_printing_id_resolution():
+    from cardvision.palworld.boardcast import build_boardcast_from_records, decode_boardcast_fork_code
+
+    sets, cards, printings = _sample_seeds()
+    sets.extend(
+        [
+            {"id": 7, "code": "EBP02", "name": "Eternal Ascent", "region": "en", "type": "booster"},
+            {"id": 8, "code": "BP02", "name": "Eternal Ascent (JP)", "region": "jp", "type": "booster"},
+        ]
+    )
+    extra_cards = [
+        {
+            "id": 40,
+            "setId": 2,
+            "cardNumber": "EBP01-026",
+            "name": "Relaxaurus – Hungry Gunner",
+            "nameJp": "腹ペコ砲手 – ペコドン",
+            "slug": "ebp01-026-relaxaurus",
+            "cardType": "pal",
+            "color": "Blue",
+            "cost": 7,
+            "power": 1200,
+            "durability": None,
+            "strike": 2,
+            "element": "Water",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "AUTO@OnDeploy@Deal 500 Damage@.",
+        },
+        {
+            "id": 41,
+            "setId": 6,
+            "cardNumber": "PROMO-NFS-008",
+            "name": "Relaxaurus",
+            "nameJp": None,
+            "slug": "promo-nfs-008",
+            "cardType": "pal",
+            "color": None,
+            "cost": None,
+            "power": None,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "",
+        },
+        {
+            "id": 43,
+            "setId": 7,
+            "cardNumber": "EBP02-062",
+            "name": "Dazemu – Stride of Oblivion",
+            "nameJp": None,
+            "slug": "ebp02-062-dazemu",
+            "cardType": "pal",
+            "color": "Green",
+            "cost": 6,
+            "power": 900,
+            "durability": None,
+            "strike": 2,
+            "element": "Grass",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Planting"],
+            "rulesText": "CONT@Swift",
+        },
+        {
+            "id": 44,
+            "setId": 8,
+            "cardNumber": "BP02-062",
+            "name": "忘却の足取り – トリステップ",
+            "nameJp": "忘却の足取り – トリステップ",
+            "slug": "bp02-062",
+            "cardType": "pal",
+            "color": "Green",
+            "cost": 6,
+            "power": 900,
+            "durability": None,
+            "strike": 2,
+            "element": "Grass",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Planting"],
+            "rulesText": "",
+        },
+    ]
+    cards.extend(extra_cards)
+    printings.extend(
+        {
+            "id": c["id"],
+            "cardId": c["id"],
+            "rarity": "C",
+            "imageUrl": f"/images/cards/{c['cardNumber']}.png",
+            "language": "jp" if c["setId"] == 8 else "en",
+            "isParallel": False,
+        }
+        for c in extra_cards
+    )
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-canonical.json")
+
+    records = [
+        {
+            "t": 0.0,
+            "analysisW": 1000,
+            "analysisH": 1000,
+            "boardGraph": {
+                "tracks": [
+                    {"trackId": "T1", "state": "VISIBLE", "box": [280, 600, 80, 110], "lockedCardId": "PROMO-NFS-008"},
+                    {"trackId": "T2", "state": "VISIBLE", "box": [420, 600, 80, 110], "lockedCardId": "BP02-062"},
+                    {"trackId": "T3", "state": "VISIBLE", "box": [520, 340, 80, 110], "lockedCardId": "PR-024"},
+                    {"trackId": "T4", "state": "VISIBLE", "box": [240, 860, 80, 110], "lockedCardId": "SOUL-001"},
+                ]
+            },
+        }
+    ]
+    bc = build_boardcast_from_records(records, cat, canonical_ids=True)
+    assert set(bc["cards"].keys()) == {"EBP01-026", "EBP02-062", "ESOUL-001"}
+    assert bc["cards"]["EBP01-026"]["color"] == "Blue"
+    assert bc["cards"]["EBP02-062"]["color"] == "Green"
+    assert [p["cardId"] for p in bc["turns"][0]["p1"]["pals"]] == ["EBP01-026", "EBP02-062"]
+    assert [p["cardId"] for p in bc["turns"][0]["p2"]["pals"]] == ["EBP02-062"]
+    fork_doc = decode_boardcast_fork_code(bc["turns"][0]["forkP1Code"])
+    assert fork_doc is not None
+    assert [p[0] for p in fork_doc["p"][0]["pals"]] == ["EBP01-026", "EBP02-062"]
+
+    # Opting out preserves raw printing IDs.
+    bc_raw = build_boardcast_from_records(records, cat, canonical_ids=False)
+    assert "PROMO-NFS-008" in bc_raw["cards"]
+    assert "BP02-062" in bc_raw["cards"]
+    assert "PR-024" in bc_raw["cards"]
+
+
+def test_boardcast_two_pass_auto_color_and_pool_prior():
+    from cardvision.palworld.boardcast import build_boardcast_from_records
+
+    sets, cards, printings = _sample_seeds()
+    extra_cards = [
+        {
+            "id": 50,
+            "setId": 2,
+            "cardNumber": "EBP01-026",
+            "name": "Relaxaurus – Hungry Gunner",
+            "nameJp": None,
+            "slug": "ebp01-026",
+            "cardType": "pal",
+            "color": "Blue",
+            "cost": 7,
+            "power": 1200,
+            "durability": None,
+            "strike": 2,
+            "element": "Water",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "",
+        },
+        {
+            "id": 51,
+            "setId": 2,
+            "cardNumber": "EBP01-074",
+            "name": "Shadowbeak – Seed of Despair",
+            "nameJp": None,
+            "slug": "ebp01-074",
+            "cardType": "pal",
+            "color": "Purple",
+            "cost": 7,
+            "power": 1300,
+            "durability": None,
+            "strike": 3,
+            "element": "Dark",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "",
+        },
+    ]
+    cards.extend(extra_cards)
+    printings.extend(
+        {
+            "id": c["id"],
+            "cardId": c["id"],
+            "rarity": "C",
+            "imageUrl": f"/images/cards/{c['cardNumber']}.png",
+            "language": "en",
+            "isParallel": False,
+        }
+        for c in extra_cards
+    )
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-prior.json")
+
+    def _tr(
+        tid: str,
+        cid: str,
+        box: list[float],
+        conf: float,
+        *,
+        det_index: int | None = None,
+        topk: list[dict] | None = None,
+    ) -> dict:
+        out: dict = {
+            "trackId": tid,
+            "state": "VISIBLE",
+            "cls": 0,
+            "box": box,
+            "lockedCardId": cid,
+            "lockConfidence": conf,
+            "rawConfidence": conf,
+        }
+        if det_index is not None:
+            out["detIndex"] = det_index
+        if topk is not None:
+            out["topK"] = topk
+        return out
+
+    # P1 establishes Red + Blue (5+ high-conf detections); P2 establishes Green (4+ high-conf detections).
+    p1_red = _tr("P1_R", "EBP01-011", [220, 600, 80, 110], 0.91)
+    p1_blue = _tr("P1_B", "EBP01-026", [360, 600, 80, 110], 0.89)
+    p2_green = _tr("P2_G", "PR-024", [480, 340, 80, 110], 0.88)
+
+    # Low-confidence off-color singleton on P1 (Green, conf=0.69, count=1) -> must be dropped.
+    p1_stray_offcolor = _tr("P1_STRAY", "PR-024", [520, 600, 80, 110], 0.69)
+
+    # Borderline off-color track on P1 (Purple at 0.73) whose box topK contains in-color + in-pool EBP01-026 at 0.70.
+    # Boosted score: 0.70 + 0.04 (in-color) + 0.05 (in-pool) = 0.79 >= 0.73 + 0.02 -> must rescore to EBP01-026!
+    p1_borderline = _tr("P1_RESCORE", "EBP01-074", [640, 600, 80, 110], 0.73, det_index=7)
+    rescore_box = {
+        "i": 7,
+        "class": "face",
+        "accepted": True,
+        "box": [640, 600, 80, 110],
+        "cardId": "EBP01-074",
+        "similarity": 0.73,
+        "topK": [
+            {"cardId": "EBP01-074", "similarity": 0.73},
+            {"cardId": "EBP01-026", "similarity": 0.70},
+        ],
+    }
+
+    records = [
+        {"t": 0.0, "analysisW": 1000, "analysisH": 1000, "boardGraph": {"tracks": [p1_red, p1_blue, p2_green]}},
+        {"t": 6.0, "analysisW": 1000, "analysisH": 1000, "boardGraph": {"tracks": [p1_red, p1_blue, p2_green]}},
+        {
+            "t": 12.0,
+            "analysisW": 1000,
+            "analysisH": 1000,
+            "boxes": [rescore_box],
+            "boardGraph": {"tracks": [p1_red, p1_blue, p1_stray_offcolor, p1_borderline, p2_green]},
+        },
+        {
+            "t": 18.0,
+            "analysisW": 1000,
+            "analysisH": 1000,
+            "boxes": [rescore_box],
+            "boardGraph": {"tracks": [p1_red, p1_blue, p1_borderline, p2_green]},
+        },
+    ]
+
+    bc = build_boardcast_from_records(records, cat, split="vertical", leave_grace_frames=0, auto_prior=True)
+    assert set(bc["deckColors"]["p1"]) == {"Red", "Blue"}
+    assert bc["deckColors"]["p2"] == ["Green"]
+
+    p1_deck_ids = {e["cardId"] for e in bc["inferredDecks"]["p1"]["main"]}
+    assert "PR-024" not in p1_deck_ids  # off-color singleton dropped
+    assert "EBP01-074" not in p1_deck_ids  # borderline misread rescued via topK
+    assert "EBP01-074" not in bc["cards"]
+    # Rescored second copy of EBP01-026 raises P1's inferred EBP01-026 copy count to 2.
+    ebp01_026_entry = next(e for e in bc["inferredDecks"]["p1"]["main"] if e["cardId"] == "EBP01-026")
+    assert ebp01_026_entry["count"] == 2
+
+    # Disabling auto_prior leaves both the off-color singleton and un-rescored Purple detection intact.
+    bc_off = build_boardcast_from_records(records, cat, split="vertical", leave_grace_frames=0, auto_prior=False)
+    p1_raw_ids = {e["cardId"] for e in bc_off["inferredDecks"]["p1"]["main"]}
+    assert "PR-024" in p1_raw_ids
+    assert "EBP01-074" in p1_raw_ids
+
+
+def test_boardcast_realistic_turn_segmentation_and_direct_strike_life():
+    from cardvision.palworld.boardcast import build_boardcast_from_records, decode_boardcast_fork_code
+
+    sets, cards, printings = _sample_seeds()
+    cards.append(
+        {
+            "id": 60,
+            "setId": 2,
+            "cardNumber": "EBP01-026",
+            "name": "Relaxaurus – Hungry Gunner",
+            "nameJp": None,
+            "slug": "ebp01-026",
+            "cardType": "pal",
+            "color": "Blue",
+            "cost": 7,
+            "power": 1200,
+            "durability": None,
+            "strike": 2,
+            "element": "Water",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "",
+        }
+    )
+    printings.append(
+        {
+            "id": 60,
+            "cardId": 60,
+            "rarity": "SR",
+            "imageUrl": "/images/cards/EBP01-026.png",
+            "language": "en",
+            "isParallel": False,
+        }
+    )
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-turns-life.json")
+
+    def _frame(t: float, tracks: list[dict]) -> dict:
+        return {"t": t, "analysisW": 1000, "analysisH": 1000, "boardGraph": {"tracks": tracks}}
+
+    p1_pal_stand = {"trackId": "P1_A", "state": "VISIBLE", "box": [260, 600, 80, 110], "lockedCardId": "EBP01-026"}
+    p1_pal_rest = {"trackId": "P1_A", "state": "VISIBLE", "box": [260, 600, 110, 80], "lockedCardId": "EBP01-026"}
+    p1_pal_b = {"trackId": "P1_B", "state": "VISIBLE", "box": [420, 600, 80, 110], "lockedCardId": "EBP01-011"}
+    p1_s1 = {"trackId": "P1_S1", "state": "VISIBLE", "box": [200, 860, 80, 110], "lockedCardId": "ESOUL-001"}
+    p2_s1 = {"trackId": "P2_S1", "state": "VISIBLE", "box": [480, 100, 80, 110], "lockedCardId": "ESOUL-001"}
+    p2_s2 = {"trackId": "P2_S2", "state": "VISIBLE", "box": [580, 100, 80, 110], "lockedCardId": "ESOUL-001"}
+    p2_pal_a = {"trackId": "P2_A", "state": "VISIBLE", "box": [480, 340, 80, 110], "lockedCardId": "ETD03-002"}
+
+    # 20-frame match stream (t=0..114 at 6s intervals, min_turn_gap_sec=18):
+    # - t=0..12: Turn 1 (P1 active). At t=12, P1 rests unassigned EBP01-026 (strike=2, no KO) -> P2 Life 10 -> 8.
+    # - t=18 (dt=18 < 42): P2 deploys 1 Pal alone (evidence=1 < 2) -> must NOT split Turn 2 yet!
+    # - t=24 (dt=24 >= 18): P2 Soul grows 1 -> 2 (evidence=2) -> switches cleanly to Turn 2 (P2 active).
+    # - t=42 (dt=18 < 42): P1 stands up only 1 card (evidence=1 < 2) -> must NOT split Turn 3 yet!
+    # - t=66 (dt=42 >= max(18*2.2, 42)): P1 deploys 1 Pal (evidence=1) -> switches cleanly to Turn 3 (P1 active).
+    records: list[dict] = []
+    for idx in range(20):
+        t = float(idx * 6)
+        if idx < 2:
+            tracks = [p1_pal_stand, p1_s1, p2_s1]
+        elif idx == 2:
+            tracks = [p1_pal_rest, p1_s1, p2_s1]
+        elif idx == 3:
+            tracks = [p1_pal_rest, p1_s1, p2_s1, p2_pal_a]
+        elif idx < 7:
+            tracks = [p1_pal_rest, p1_s1, p2_s1, p2_s2, p2_pal_a]
+        elif idx < 11:
+            tracks = [p1_pal_stand, p1_s1, p2_s1, p2_s2, p2_pal_a]
+        else:
+            tracks = [p1_pal_stand, p1_pal_b, p1_s1, p2_s1, p2_s2, p2_pal_a]
+        records.append(_frame(t, tracks))
+
+    bc = build_boardcast_from_records(records, cat, split="vertical", min_turn_gap_sec=18.0, leave_grace_frames=0)
+    assert len(bc["turns"]) == 3
+    assert [(t["turnNumber"], t["activePlayer"], t["tStartSec"]) for t in bc["turns"]] == [
+        (1, "p1", 0.0),
+        (2, "p2", 24.0),
+        (3, "p1", 66.0),
+    ]
+
+    # Direct strike on Turn 1 decrements P2 Life 10 -> 8 and propagates to Turn 1..3 boards and PWCF fork codes.
+    rest_ev = next(e for e in bc["turns"][0]["events"] if e["kind"] == "card_rested" and e["cardId"] == "EBP01-026")
+    assert any("Estimated direct strike (Life 10 → 8)" in s for s in (rest_ev.get("subEffects") or []))
+    assert bc["turns"][0]["p1"]["life"] == 10
+    assert bc["turns"][0]["p2"]["life"] == 8
+    assert bc["turns"][1]["p2"]["life"] == 8
+    assert bc["turns"][2]["p2"]["life"] == 8
+
+    fork_p1 = decode_boardcast_fork_code(bc["turns"][1]["forkP1Code"])
+    fork_p2 = decode_boardcast_fork_code(bc["turns"][1]["forkP2Code"])
+    assert fork_p1 is not None and fork_p1["p"][1]["life"] == 8
+    assert fork_p2 is not None and fork_p2["p"][0]["life"] == 8
+
+
+def test_boardcast_compact_step_encoding():
+    from cardvision.palworld.boardcast import build_boardcast_from_records
+
+    sets, cards, printings = _sample_seeds()
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-compact-steps.json")
+
+    # Single turn: P2 board stays static across all frames; P1 has graveyard + deploys Rooby then rests it.
+    records = [
+        {
+            "t": 0.0,
+            "analysisW": 1000,
+            "analysisH": 1000,
+            "boardGraph": {
+                "tracks": [
+                    {"trackId": "P1_G", "state": "VISIBLE", "box": [860, 600, 80, 110], "lockedCardId": "EBP01-015"},
+                    {"trackId": "P1_A", "state": "VISIBLE", "box": [280, 600, 80, 110], "lockedCardId": "EBP01-011"},
+                    {"trackId": "P2_A", "state": "VISIBLE", "box": [480, 340, 80, 110], "lockedCardId": "ETD03-002"},
+                ]
+            },
+        },
+        {
+            "t": 5.0,
+            "analysisW": 1000,
+            "analysisH": 1000,
+            "boardGraph": {
+                "tracks": [
+                    {"trackId": "P1_G", "state": "VISIBLE", "box": [860, 600, 80, 110], "lockedCardId": "EBP01-015"},
+                    {"trackId": "P1_A", "state": "VISIBLE", "box": [280, 600, 110, 80], "lockedCardId": "EBP01-011"},
+                    {"trackId": "P2_A", "state": "VISIBLE", "box": [480, 340, 80, 110], "lockedCardId": "ETD03-002"},
+                ]
+            },
+        },
+    ]
+    bc = build_boardcast_from_records(records, cat, split="vertical", min_turn_gap_sec=20.0, leave_grace_frames=0)
+    assert len(bc["turns"]) == 1
+    turn = bc["turns"][0]
+    # Canonical turn board retains full label + graveyardSeen.
+    assert turn["p1"]["label"] == "Player 1"
+    assert turn["p1"]["graveyardSeen"] == ["EBP01-015"]
+    assert turn["p2"]["label"] == "Player 2"
+    assert turn["p2"]["life"] == 9  # P1 EBP01-011 (strike=1) rested at t=5
+
+    steps = turn["steps"]
+    assert len(steps) >= 2
+    for st in steps:
+        for side in ("p1", "p2"):
+            if side in st:
+                assert "label" not in st[side]
+                assert "graveyardSeen" not in st[side]
+                assert "pals" in st[side] and "life" in st[side]
+    # At t=0, P1 matches turn canonical board (best frame is t=0) so step["p1"] is omitted;
+    # P2 had life=10 vs turn life=9 so step["p2"] is emitted without label/graveyardSeen.
+    first_step = steps[0]
+    assert "p1" not in first_step
+    assert "p2" in first_step and first_step["p2"]["life"] == 10
+    # At t=5, P2 has life=9 matching turn p2 so step["p2"] is omitted completely!
+    rest_step = next(s for s in steps if s["tSec"] == 5.0)
+    assert "p2" not in rest_step
+    assert "p1" in rest_step and rest_step["p1"]["pals"][0]["orientation"] == "rest"
+
 

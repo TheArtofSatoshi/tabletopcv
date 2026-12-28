@@ -175,6 +175,10 @@
         </div>
       </div>
       <ol id="turn-strip" class="turn-strip" role="list"></ol>
+      <div id="key-moments-bar" class="key-moments-bar" hidden>
+        <span class="key-moments-label">Key moments</span>
+        <div id="key-moments-list" class="key-moments-list" role="group" aria-label="Key moments quick jump"></div>
+      </div>
     </nav>
 
     <main id="main-stage" class="main-layout">
@@ -234,6 +238,13 @@
                   <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
                     <polyline points="9 18 15 12 9 6"></polyline>
                   </svg>
+                </button>
+                <button id="copy-play-link-btn" type="button" class="mini-btn copy-link-btn" disabled>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+                  </svg>
+                  <span id="copy-play-link-label">Copy play link</span>
                 </button>
               </div>
             </div>
@@ -325,7 +336,10 @@
             </div>
           </div>
           <div class="deck-meta-row">
-            <span id="deck-player-name" class="deck-player-name">Player 1</span>
+            <div class="deck-player-group">
+              <span id="deck-player-name" class="deck-player-name">Player 1</span>
+              <span id="deck-color-tags" class="deck-color-tags" hidden></span>
+            </div>
             <span id="deck-summary" class="mono-meta">0 main · 0 soul</span>
           </div>
           <ul id="deck-list" class="deck-list" role="list">

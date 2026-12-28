@@ -13,6 +13,7 @@ import {
   decodeBoardcastForkCode,
   encodeBoardcastForkCode,
   FORK_CODE_PREFIX,
+  resolveStepSideBoard,
   segmentBoardcastTurns,
   type BoardcastForkPayloadV1,
   type BoardcastTurnForkInput,
@@ -910,7 +911,20 @@ describe("Palworld Boardcast PWCF fork codec, turn segmentation, and replay buil
 
     // Grizzbolt stays bridged on the intermediate frame-2 step board (when P2 rested Chillet).
     const restStep = turns.flatMap((t) => t.steps ?? []).find((s) => s.tSec === 8 && s.actingCardId === "EBP01-009");
-    expect(restStep?.p1.pals.some((p) => p.cardId === "ETD01-001")).toBe(true);
+    expect(restStep).toBeDefined();
+    // Compact step encoding omits p1 when it matches the turn's canonical p1 board (which also bridges Grizzbolt).
+    expect(restStep?.p1).toBeUndefined();
+    expect(resolveStepSideBoard(turns[0]!, restStep, "p1").pals.some((p) => p.cardId === "ETD01-001")).toBe(true);
+    for (const step of turns[0]!.steps ?? []) {
+      if (step.p1) {
+        expect("label" in step.p1).toBe(false);
+        expect("graveyardSeen" in step.p1).toBe(false);
+      }
+      if (step.p2) {
+        expect("label" in step.p2).toBe(false);
+        expect("graveyardSeen" in step.p2).toBe(false);
+      }
+    }
 
     // Explicit opt-out (`debounceOcclusions: false`) preserves raw un-debounced events.
     const rawTurns = segmentBoardcastTurns(snapshots, {
@@ -922,5 +936,78 @@ describe("Palworld Boardcast PWCF fork codec, turn segmentation, and replay buil
     });
     const rawLeft = rawTurns.flatMap((t) => t.events).filter((e) => e.kind === "card_left_board");
     expect(rawLeft.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("uses composite turn evidence on long streams (>=15 snapshots), emits deckColors, and encodes compact steps", () => {
+    const meta = extractPalworldCatalogMeta(BOARDCAST_CATALOG);
+    const tracker = new PalworldMatchTracker({ catalogMeta: meta, p1Label: "Ash", p2Label: "Zoe" });
+    const snapshots: PalworldMatchSnapshot[] = [];
+    const step = (tSec: number, tracks: readonly TrackSnapshot[]) => {
+      snapshots.push(tracker.updateFromTracks(tSec, tracks, 1000, 1000));
+    };
+
+    const p1Grizz = makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 72, 100]);
+    const p1GrizzRest = makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 100, 72]);
+    const p1Soul = makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]);
+    const p2Soul1 = makeSnap("p2-s1", "ESOUL-001", "Soul", [420, 80, 64, 90]);
+    const p2Soul2 = makeSnap("p2-s2", "ESOUL-001", "Soul", [500, 80, 64, 90]);
+    const p2Chillet = makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 72, 100]);
+
+    // 18 snapshots every 6s (t=0..102), minTurnGapSec=18 (2.2x = 39.6s):
+    // - t=0..12: Turn 1 (P1 active), P1 rests Grizzbolt at t=12.
+    // - t=18 (dt=18 < 39.6): P2 deploys single Pal (evidence=1 < 2) -> must NOT split Turn 2 yet.
+    // - t=24 (dt=24 >= 18): P2 Soul grows 1 -> 2 (evidence=2) -> switches to Turn 2 (P2 active).
+    // - t=42 (dt=18 < 39.6): P1 stands single Pal (evidence=1 < 2) -> must NOT split Turn 3 yet.
+    // - t=66 (dt=42 >= 39.6): P1 deploys Structure (evidence=1) -> switches to Turn 3 (P1 active).
+    const p1Struct = makeSnap("p1-st1", "EBP01-015", "Mounted Machine Gun", [360, 580, 100, 72]);
+    for (let idx = 0; idx < 18; idx += 1) {
+      const t = idx * 6;
+      if (idx < 2) {
+        step(t, [p1Grizz, p1Soul, p2Soul1]);
+      } else if (idx === 2) {
+        step(t, [p1GrizzRest, p1Soul, p2Soul1]);
+      } else if (idx === 3) {
+        step(t, [p1GrizzRest, p1Soul, p2Soul1, p2Chillet]);
+      } else if (idx < 7) {
+        step(t, [p1GrizzRest, p1Soul, p2Soul1, p2Soul2, p2Chillet]);
+      } else if (idx < 11) {
+        step(t, [p1Grizz, p1Soul, p2Soul1, p2Soul2, p2Chillet]);
+      } else {
+        step(t, [p1Grizz, p1Struct, p1Soul, p2Soul1, p2Soul2, p2Chillet]);
+      }
+    }
+
+    const bc = buildBoardcastFromSnapshots(snapshots, {
+      catalogMeta: meta,
+      p1Label: "Ash",
+      p2Label: "Zoe",
+      minTurnGapSec: 18,
+      debounceOcclusions: false,
+    });
+
+    expect(bc.turns).toHaveLength(3);
+    expect(bc.turns.map((t) => [t.turnNumber, t.activePlayer, t.tStartSec])).toEqual([
+      [1, "p1", 0],
+      [2, "p2", 24],
+      [3, "p1", 66],
+    ]);
+    expect(bc.deckColors).toEqual({ p1: ["Red"], p2: ["Blue"] });
+    // Compact steps never include label or graveyardSeen and resolve cleanly against parent turn.
+    for (const turn of bc.turns) {
+      expect(turn.p1.label).toBe("Ash");
+      expect(turn.p2.label).toBe("Zoe");
+      for (const st of turn.steps ?? []) {
+        if (st.p1) {
+          expect("label" in st.p1).toBe(false);
+          expect("graveyardSeen" in st.p1).toBe(false);
+        }
+        if (st.p2) {
+          expect("label" in st.p2).toBe(false);
+          expect("graveyardSeen" in st.p2).toBe(false);
+        }
+        expect(resolveStepSideBoard(turn, st, "p1").label).toBe("Ash");
+        expect(resolveStepSideBoard(turn, st, "p2").label).toBe("Zoe");
+      }
+    }
   });
 });

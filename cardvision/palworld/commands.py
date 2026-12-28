@@ -127,7 +127,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default="vertical",
         help="table split orientation: auto, vertical (top/bottom), or horizontal (left/right)",
     )
-    bc.add_argument("--min-turn-gap", type=float, default=12.0, help="minimum seconds between auto-detected turns")
+    bc.add_argument("--min-turn-gap", type=float, default=18.0, help="minimum seconds between auto-detected turns (default: 18)")
     bc.add_argument("--every", type=float, default=None, help="sampling cadence in seconds (recorded in metadata)")
     bc.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
 
@@ -161,7 +161,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     ing.add_argument("--id", dest="boardcast_id", metavar="SLUG", help="replay slug identifier")
     ing.add_argument("--youtube-id", metavar="ID", help="override auto-extracted YouTube video ID")
     ing.add_argument("--workdir", type=Path, metavar="DIR", help="optional persistent working directory for video, frames, and JSONL")
-    ing.add_argument("--min-turn-gap", type=float, default=12.0, help="minimum seconds between auto-detected turns")
+    ing.add_argument("--min-turn-gap", type=float, default=20.0, help="minimum seconds between auto-detected turns (default: 20)")
     ing.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
 
 

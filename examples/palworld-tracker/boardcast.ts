@@ -37,6 +37,7 @@ const MIN_LIFE = 1;
 const MAX_LIFE = 10;
 const MAX_SOULS = 10;
 const MAX_PALS = 5;
+const PALWORLD_DECK_COLORS = new Set(["Red", "Blue", "Green", "Purple"]);
 
 export interface ForkPlayerCompact {
   readonly name?: string;
@@ -140,8 +141,8 @@ export interface BoardcastStep {
   readonly casterNote?: string;
   readonly targets?: readonly BoardcastActionTarget[];
   readonly subEffects?: readonly string[];
-  readonly p1: BoardcastSideBoard;
-  readonly p2: BoardcastSideBoard;
+  readonly p1?: Partial<BoardcastSideBoard>;
+  readonly p2?: Partial<BoardcastSideBoard>;
 }
 
 export interface BoardcastTurn {
@@ -180,6 +181,10 @@ export interface PalworldBoardcastV1 {
   readonly players: {
     readonly p1: string;
     readonly p2: string;
+  };
+  readonly deckColors?: {
+    readonly p1: readonly string[];
+    readonly p2: readonly string[];
   };
   readonly turns: readonly BoardcastTurn[];
   readonly events: readonly BoardcastEvent[];
@@ -906,6 +911,54 @@ function debounceOcclusionBlips(
   return bridgedByFrame;
 }
 
+type CompactStepSideBoard = Omit<BoardcastSideBoard, "label" | "graveyardSeen">;
+
+function compactStepSide(side: BoardcastSideBoard): CompactStepSideBoard {
+  return {
+    life: side.life,
+    deckRemaining: side.deckRemaining,
+    pals: side.pals,
+    structures: side.structures,
+    gears: side.gears,
+    souls: side.souls,
+    graveyardTop: side.graveyardTop,
+    totalPower: side.totalPower,
+    standingStrike: side.standingStrike,
+  };
+}
+
+/**
+ * Resolve a step's compact/optional side snapshot against its parent turn's full canonical board.
+ */
+export function resolveStepSideBoard(
+  turn: BoardcastTurn,
+  step: BoardcastStep | null | undefined,
+  side: PalworldPlayerSide,
+): BoardcastSideBoard {
+  const base = turn[side];
+  const patch = step?.[side];
+  if (!patch) return base;
+  return {
+    ...base,
+    ...patch,
+  };
+}
+
+function inferDeckColorsFromInferredDeck(
+  deck: PlayerInferredDeck,
+  cardsMap: ReadonlyMap<string, PalworldCatalogCardMeta>,
+): string[] {
+  const counts = new Map<string, number>();
+  for (const entry of deck.main) {
+    const color = cardsMap.get(entry.cardId)?.color;
+    if (color && PALWORLD_DECK_COLORS.has(color)) {
+      counts.set(color, (counts.get(color) ?? 0) + Math.max(1, entry.count));
+    }
+  }
+  const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return sorted.slice(0, 2).map(([color]) => color);
+}
+
 /**
  * Automatically segment a sequence of `PalworldMatchSnapshot`s into `BoardcastTurn[]`
  * with flicker debouncing, effect text annotations, combat/KO notes, and per-turn `PWCF.` fork codes.
@@ -1139,9 +1192,15 @@ export function segmentBoardcastTurns(
       };
     });
 
-    // Build intra-turn board steps so users can step play-by-play inside a turn.
+    const p1Board = boardForFrame(bestSnapIdx, "p1");
+    const p2Board = boardForFrame(bestSnapIdx, "p2");
+    const turnP1Json = JSON.stringify(compactStepSide(p1Board));
+    const turnP2Json = JSON.stringify(compactStepSide(p2Board));
+
+    // Build compact intra-turn board steps (omitting redundant label/graveyardSeen and unchanged sides).
     const steps: BoardcastStep[] = [];
     const seenStepKeys = new Set<string>();
+    let prevStepSig: string | null = null;
     for (let evIdx = 0; evIdx < enrichedEvents.length; evIdx += 1) {
       const ev = enrichedEvents[evIdx]!;
       if (ev.kind === "soul_economy_changed" && enrichedEvents.some((e) => e.kind !== "soul_economy_changed")) {
@@ -1151,6 +1210,13 @@ export function segmentBoardcastTurns(
       const stepKey = `${frameIdx}:${ev.kind}:${ev.cardId ?? ""}`;
       if (seenStepKeys.has(stepKey)) continue;
       seenStepKeys.add(stepKey);
+      const stepP1Compact = compactStepSide(boardForFrame(frameIdx, "p1"));
+      const stepP2Compact = compactStepSide(boardForFrame(frameIdx, "p2"));
+      const emitP1 = JSON.stringify(stepP1Compact) === turnP1Json ? undefined : stepP1Compact;
+      const emitP2 = JSON.stringify(stepP2Compact) === turnP2Json ? undefined : stepP2Compact;
+      const stepSig = JSON.stringify([ev.cardId ?? null, ev.targets ?? null, emitP1 ?? null, emitP2 ?? null]);
+      if (stepSig === prevStepSig) continue;
+      prevStepSig = stepSig;
       steps.push({
         stepIndex: steps.length,
         tSec: ev.tSec,
@@ -1162,13 +1228,10 @@ export function segmentBoardcastTurns(
         ...(ev.casterNote !== undefined ? { casterNote: ev.casterNote } : {}),
         ...(ev.targets ? { targets: ev.targets } : {}),
         ...(ev.subEffects ? { subEffects: ev.subEffects } : {}),
-        p1: boardForFrame(frameIdx, "p1"),
-        p2: boardForFrame(frameIdx, "p2"),
+        ...(emitP1 !== undefined ? { p1: emitP1 } : {}),
+        ...(emitP2 !== undefined ? { p2: emitP2 } : {}),
       });
     }
-
-    const p1Board = boardForFrame(bestSnapIdx, "p1");
-    const p2Board = boardForFrame(bestSnapIdx, "p2");
 
     // Collect 1..3 featured non-Soul card IDs for visual card-thumbnail turn scrubber.
     const featuredCardIds: string[] = [];
@@ -1270,7 +1333,19 @@ export function segmentBoardcastTurns(
 
     let nextActive: PalworldPlayerSide | null = null;
     if (dt >= minTurnGapSec) {
-      if (validOtherStand || validOtherSoul || otherBoardDeploy) {
+      if (snapshots.length >= 15) {
+        const otherEvidence =
+          (validOtherSoul ? 2 : 0) +
+          (validOtherStand ? (stoodOther.count >= 2 ? 2 : 1) : 0) +
+          (otherBoardDeploy ? 1 : 0);
+        const activeEvidence = validActiveStand ? (stoodActive.count >= 2 ? 2 : 1) : 0;
+        const requiredEvidence = dt < minTurnGapSec * 2.2 ? 2 : 1;
+        if (otherEvidence >= requiredEvidence) {
+          nextActive = other;
+        } else if (activeEvidence >= requiredEvidence) {
+          nextActive = activePlayer;
+        }
+      } else if (validOtherStand || validOtherSoul || otherBoardDeploy) {
         nextActive = other;
       } else if (validActiveStand) {
         // Active player stood up rested cards again after a turn gap (e.g., opponent turn had no visible cards).
@@ -1403,6 +1478,11 @@ export function buildBoardcastFromSnapshots(
       : {}),
   };
 
+  const deckColors = {
+    p1: inferDeckColorsFromInferredDeck(inferredP1, cardsMap),
+    p2: inferDeckColorsFromInferredDeck(inferredP2, cardsMap),
+  };
+
   return {
     schemaVersion: BOARDCAST_SCHEMA_VERSION,
     kind: BOARDCAST_KIND,
@@ -1411,6 +1491,7 @@ export function buildBoardcastFromSnapshots(
     ...(options.event ? { event: options.event } : {}),
     source,
     players: { p1: p1Label, p2: p2Label },
+    deckColors,
     turns,
     events,
     inferredDecks: { p1: inferredP1, p2: inferredP2 },

@@ -44,6 +44,25 @@ type EditableBoardcastEvent = BoardcastEvent & {
   readonly casterNote?: string;
 };
 
+interface KeyMoment {
+  readonly turnIndex: number;
+  readonly turnNumber: number;
+  readonly stepIndex: number;
+  readonly side: PalworldPlayerSide;
+  readonly isKo: boolean;
+  readonly tag: string;
+  readonly tSec: number;
+  readonly tooltip: string;
+  readonly score: number;
+}
+
+type BoardcastDeckColorsMap = {
+  readonly deckColors?: {
+    readonly p1?: readonly string[];
+    readonly p2?: readonly string[];
+  };
+};
+
 type CardSlotMutation =
   | { readonly kind: "replace"; readonly cardId: string }
   | { readonly kind: "orientation"; readonly orientation: PalworldOrientation }
@@ -78,6 +97,8 @@ const turnReadoutEl = byId<HTMLElement>("turn-readout");
 const prevTurnBtn = byId<HTMLButtonElement>("prev-turn-btn");
 const nextTurnBtn = byId<HTMLButtonElement>("next-turn-btn");
 const turnStripEl = byId<HTMLOListElement>("turn-strip");
+const keyMomentsBarEl = byId<HTMLElement>("key-moments-bar");
+const keyMomentsListEl = byId<HTMLElement>("key-moments-list");
 const sourceBadge = byId<HTMLElement>("source-badge");
 const streamClockEl = byId<HTMLElement>("stream-clock");
 const syncBtn = byId<HTMLButtonElement>("sync-btn");
@@ -92,6 +113,8 @@ const calloutStepBadgeEl = byId<HTMLElement>("callout-step-badge");
 const calloutTimeEl = byId<HTMLElement>("callout-time");
 const prevStepBtn = byId<HTMLButtonElement>("prev-step-btn");
 const nextStepBtn = byId<HTMLButtonElement>("next-step-btn");
+const copyPlayLinkBtn = byId<HTMLButtonElement>("copy-play-link-btn");
+const copyPlayLinkLabelEl = byId<HTMLElement>("copy-play-link-label");
 const calloutBodyEl = byId<HTMLElement>("callout-body");
 const forkTurnMetaEl = byId<HTMLElement>("fork-turn-meta");
 const forkP1Link = byId<HTMLAnchorElement>("fork-p1-link");
@@ -114,6 +137,7 @@ const spotlightBody = byId<HTMLElement>("spotlight-body");
 const deckTabP1 = byId<HTMLButtonElement>("deck-tab-p1");
 const deckTabP2 = byId<HTMLButtonElement>("deck-tab-p2");
 const deckPlayerNameEl = byId<HTMLElement>("deck-player-name");
+const deckColorTagsEl = byId<HTMLElement>("deck-color-tags");
 const deckSummaryEl = byId<HTMLElement>("deck-summary");
 const deckListEl = byId<HTMLUListElement>("deck-list");
 const copyDeckBtn = byId<HTMLButtonElement>("copy-deck-btn");
@@ -125,11 +149,18 @@ const params = new URLSearchParams(window.location.search);
 const imagesBase = (params.get("images") || "/images/").replace(/\/?$/, "/");
 const initialDataUrl = params.get("data");
 const initialVideoOverride = params.get("video");
+const initialMatchParam = params.get("match")?.trim() || null;
 const initialTurnParam = Number.parseInt(params.get("turn") ?? "", 10);
+const initialStepParam = Number.parseInt(params.get("step") ?? "", 10);
 
 let currentBoardcast: PalworldBoardcastV1 | null = null;
 let originalBoardcast: PalworldBoardcastV1 | null = null;
 let libraryMatches: LibraryEntry[] = [];
+let activeMatchSlug: string | null = null;
+let pendingInitialTurn: number | null =
+  Number.isInteger(initialTurnParam) && initialTurnParam >= 1 ? initialTurnParam : null;
+let pendingInitialStep: number | null =
+  Number.isInteger(initialStepParam) && initialStepParam >= 1 ? initialStepParam : null;
 let activeTurnIndex = 0;
 let activeStepIndex = -1; // -1 = turn overview; 0..steps.length-1 = specific intra-turn play
 let perspectiveFlipped = false; // false => P1 bottom / P2 top; true => P2 bottom / P1 top
@@ -153,7 +184,9 @@ let ytHandshakeTimer: number | null = null;
 let pendingYtSeekSec: number | null = null;
 let ignoreVideoSyncUntilMs = 0;
 let currentStreamSec = 0;
-let copyResetTimer: number | null = null;
+let lastAnnouncement = "";
+const copyResetTimers = new WeakMap<HTMLButtonElement, number>();
+const copyOriginalLabels = new WeakMap<HTMLButtonElement, string>();
 let localObjectUrl: string | null = null;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -206,10 +239,137 @@ function setStatus(kind: "idle" | "ready" | "error", text: string): void {
 }
 
 function announce(text: string): void {
+  let msg = text;
+  if (msg === lastAnnouncement) {
+    msg += "\u00A0";
+  }
+  lastAnnouncement = msg;
   srAnnouncer.textContent = "";
   window.requestAnimationFrame(() => {
-    srAnnouncer.textContent = text;
+    srAnnouncer.textContent = msg;
   });
+}
+
+function slugifyMatchId(raw: string): string {
+  return raw.trim().replace(/[^A-Za-z0-9_-]/g, "-");
+}
+
+/**
+ * Hydrate a compact step side board against its parent turn side board.
+ * Backward-compatible with both full legacy step boards and compact steps where `step.p1` / `step.p2`
+ * may be omitted (unchanged from `turn`) or omit `label` / `graveyardSeen`.
+ */
+function resolveStepSideBoard(
+  turnSide: BoardcastSideBoard,
+  stepSide?: Partial<BoardcastSideBoard> | null,
+): BoardcastSideBoard {
+  if (!stepSide) return turnSide;
+  return {
+    ...turnSide,
+    ...stepSide,
+    label: stepSide.label ?? turnSide.label,
+    graveyardSeen: stepSide.graveyardSeen ?? turnSide.graveyardSeen,
+  };
+}
+
+function normalizeDeckColorName(raw: string): string | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+  if (lower === "colorless" || lower === "neutral" || lower === "none" || lower === "generic") {
+    return null;
+  }
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+function resolveDeckColors(doc: PalworldBoardcastV1, side: PalworldPlayerSide): readonly string[] {
+  const explicit = (doc as BoardcastDeckColorsMap).deckColors?.[side];
+  if (Array.isArray(explicit) && explicit.length > 0) {
+    const out: string[] = [];
+    for (const raw of explicit) {
+      if (typeof raw !== "string") continue;
+      const norm = normalizeDeckColorName(raw);
+      if (norm && !out.includes(norm)) {
+        out.push(norm);
+        if (out.length >= 2) break;
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  const counts = new Map<string, number>();
+  const tallyCard = (cardId: string, weight: number): void => {
+    const colorRaw = doc.cards[cardId]?.color;
+    if (typeof colorRaw !== "string") return;
+    const norm = normalizeDeckColorName(colorRaw);
+    if (!norm) return;
+    counts.set(norm, (counts.get(norm) ?? 0) + Math.max(1, weight));
+  };
+
+  const inferred = doc.inferredDecks[side];
+  for (const entry of inferred.main) {
+    tallyCard(entry.cardId, entry.count);
+  }
+  if (counts.size === 0) {
+    for (const turn of doc.turns) {
+      const board = turn[side];
+      for (const pal of board.pals) tallyCard(pal.cardId, 1);
+      for (const st of board.structures) tallyCard(st.cardId, 1);
+      for (const gear of board.gears) tallyCard(gear.cardId, 1);
+    }
+  }
+
+  return Array.from(counts.entries())
+    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
+    .slice(0, 2)
+    .map(([color]) => color);
+}
+
+function createDeckColorTagElement(colorName: string): HTMLSpanElement {
+  const tag = document.createElement("span");
+  tag.className = "deck-color-tag";
+  const dot = document.createElement("span");
+  const slug = colorName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  dot.className = `deck-color-dot color-${slug}`;
+  dot.setAttribute("aria-hidden", "true");
+  const lbl = document.createElement("span");
+  lbl.textContent = colorName;
+  tag.appendChild(dot);
+  tag.appendChild(lbl);
+  return tag;
+}
+
+function syncUrlParams(): void {
+  if (!currentBoardcast || currentBoardcast.turns.length === 0) return;
+  try {
+    const url = new URL(window.location.href);
+    const matchedLib = libraryMatches.find(
+      (m) =>
+        m.id === activeMatchSlug ||
+        m.id === currentBoardcast!.id ||
+        m.id === slugifyMatchId(currentBoardcast!.id),
+    );
+    const matchSlug = activeMatchSlug || matchedLib?.id || slugifyMatchId(currentBoardcast.id);
+    if (matchSlug) {
+      url.searchParams.set("match", matchSlug);
+    }
+    const turn = currentBoardcast.turns[activeTurnIndex];
+    if (turn) {
+      url.searchParams.set("turn", String(turn.turnNumber));
+    }
+    if (activeStepIndex >= 0) {
+      url.searchParams.set("step", String(activeStepIndex + 1));
+    } else {
+      url.searchParams.delete("step");
+    }
+    const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextUrl !== currentUrl) {
+      window.history.replaceState(null, "", nextUrl);
+    }
+  } catch {
+    // Ignore history API errors under restricted or opaque origins.
+  }
 }
 
 function formatTime(sec: number): string {
@@ -456,7 +616,11 @@ function setupVideoSource(boardcast: PalworldBoardcastV1): void {
 
   if (!overrideVideo && src.type === "youtube" && isSafeYoutubeId(src.youtubeId)) {
     activeStreamMode = "youtube";
-    const startSec = Math.max(0, Math.floor(boardcast.turns[activeTurnIndex]?.tStartSec ?? 0));
+    const activeTurn = boardcast.turns[activeTurnIndex];
+    const activeSteps = activeTurn ? getTurnSteps(activeTurn) : [];
+    const activeStep =
+      activeStepIndex >= 0 && activeStepIndex < activeSteps.length ? activeSteps[activeStepIndex]! : null;
+    const startSec = Math.max(0, Math.floor(activeStep?.tSec ?? activeTurn?.tStartSec ?? 0));
     const originOk = /^https?:\/\//i.test(window.location.origin);
     const originParam = originOk ? `&origin=${encodeURIComponent(window.location.origin)}` : "";
     ytIframe.src =
@@ -515,6 +679,8 @@ function handlePlaybackTimeSample(tSec: number): void {
       activeStepIndex = matchedStep;
       selectedSlot = null;
       renderActiveTurn();
+      renderKeyMoments();
+      syncUrlParams();
       if (editMode) {
         renderSpotlightForCurrentSelection();
       }
@@ -694,7 +860,7 @@ function markDirty(): void {
 function getActiveBoardForSide(turn: BoardcastTurn, side: PalworldPlayerSide): BoardcastSideBoard {
   const steps = getTurnSteps(turn);
   const activeStep = activeStepIndex >= 0 && activeStepIndex < steps.length ? steps[activeStepIndex]! : null;
-  return activeStep ? activeStep[side] : turn[side];
+  return resolveStepSideBoard(turn[side], activeStep?.[side]);
 }
 
 function getSlotCard(
@@ -816,14 +982,18 @@ function applyCardSlotEdit(slot: SelectedCardSlot, mutation: CardSlotMutation, r
 
   const hasExplicitSteps = Boolean(turn.steps && turn.steps.length > 0);
   const editingExplicitStep = hasExplicitSteps && activeStepIndex >= 0 && activeStepIndex < (turn.steps?.length ?? 0);
-  const sourceBoard = editingExplicitStep && turn.steps ? turn.steps[activeStepIndex]![slot.side] : turn[slot.side];
+  const sourceBoard =
+    editingExplicitStep && turn.steps
+      ? resolveStepSideBoard(turn[slot.side], turn.steps[activeStepIndex]![slot.side])
+      : turn[slot.side];
   const oldCard = getSlotCard(sourceBoard, slot);
   if (!oldCard) return;
 
   let updatedTurn: BoardcastTurn;
   if (editingExplicitStep && turn.steps) {
     const step = turn.steps[activeStepIndex]!;
-    const nextStepSide = applyMutationToSideBoard(step[slot.side], slot.zone, slot.index, mutation);
+    const resolvedStepSide = resolveStepSideBoard(turn[slot.side], step[slot.side]);
+    const nextStepSide = applyMutationToSideBoard(resolvedStepSide, slot.zone, slot.index, mutation);
     const nextSteps = turn.steps.map((s, i) => (i === activeStepIndex ? { ...s, [slot.side]: nextStepSide } : s));
 
     const matchIdx = findMatchingZoneIndex(turn[slot.side], slot.zone, slot.index, oldCard.cardId, oldCard.orientation);
@@ -871,6 +1041,7 @@ function applyCardSlotEdit(slot: SelectedCardSlot, mutation: CardSlotMutation, r
     pinnedCardId = null;
     selectedCardId = null;
     renderTurnStrip();
+    renderKeyMoments();
     renderActiveTurn();
     if (!selectedCardId) {
       resetSpotlightEmpty();
@@ -885,6 +1056,7 @@ function applyCardSlotEdit(slot: SelectedCardSlot, mutation: CardSlotMutation, r
   }
 
   renderTurnStrip();
+  renderKeyMoments();
   renderActiveTurn();
   renderSpotlightForCurrentSelection(restoreFocusId);
 }
@@ -1015,8 +1187,8 @@ function updateMatchMetadata(field: "title" | "event" | "p1" | "p2", value: stri
   const nextTurns = currentBoardcast.turns.map((turn): BoardcastTurn => {
     const nextSteps = turn.steps?.map((s) => ({
       ...s,
-      p1: { ...s.p1, label: resolvedP1 },
-      p2: { ...s.p2, label: resolvedP2 },
+      p1: { ...resolveStepSideBoard(turn.p1, s.p1), label: resolvedP1 },
+      p2: { ...resolveStepSideBoard(turn.p2, s.p2), label: resolvedP2 },
     }));
     return {
       ...turn,
@@ -1064,17 +1236,19 @@ function buildExportableBoardcast(): PalworldBoardcastV1 | null {
     const nextSteps = turn.steps?.map((s): EditableBoardcastStep => {
       const stepNote = (s as EditableBoardcastStep).casterNote?.trim();
       const { casterNote: _drop, ...rest } = s as EditableBoardcastStep;
+      const resolvedP1 = resolveStepSideBoard(turn.p1, s.p1);
+      const resolvedP2 = resolveStepSideBoard(turn.p2, s.p2);
       return {
         ...rest,
         p1: recomputeSideBoardStats({
-          ...s.p1,
+          ...resolvedP1,
           label: p1Label,
-          life: ov ? ov.p1 : s.p1.life,
+          life: ov ? ov.p1 : resolvedP1.life,
         }),
         p2: recomputeSideBoardStats({
-          ...s.p2,
+          ...resolvedP2,
           label: p2Label,
-          life: ov ? ov.p2 : s.p2.life,
+          life: ov ? ov.p2 : resolvedP2.life,
         }),
         ...(stepNote ? { casterNote: stepNote } : {}),
       };
@@ -1160,6 +1334,7 @@ function resetAllEdits(): void {
   syncEditorUiState();
   renderLibrarySelector();
   renderTurnStrip();
+  renderKeyMoments();
   renderActiveTurn();
   renderInferredDeckPanel();
   if (!selectedCardId) {
@@ -1647,6 +1822,7 @@ function renderPlayCallout(
   const hasSteps = steps.length > 0;
   prevStepBtn.disabled = !hasSteps || activeStepIndex <= 0;
   nextStepBtn.disabled = !hasSteps || activeStepIndex >= steps.length - 1;
+  copyPlayLinkBtn.disabled = !currentBoardcast || currentBoardcast.turns.length === 0;
 
   const hasKo = Boolean(step?.targets?.some((t) => t.kind === "ko"));
   playCalloutEl.className = `play-callout${step ? ` is-side-${step.side}` : ""}${hasKo ? " has-ko" : ""}`;
@@ -1821,6 +1997,18 @@ function renderSideBoard(
   roleEl.className = "side-role";
   roleEl.textContent = `${sideKey.toUpperCase()} · ${roleLabel}`;
   idWrap.appendChild(roleEl);
+
+  if (currentBoardcast) {
+    const deckColors = resolveDeckColors(currentBoardcast, sideKey);
+    if (deckColors.length > 0) {
+      const colorWrap = document.createElement("span");
+      colorWrap.className = "deck-color-tags";
+      for (const colorName of deckColors) {
+        colorWrap.appendChild(createDeckColorTagElement(colorName));
+      }
+      idWrap.appendChild(colorWrap);
+    }
+  }
 
   if (isActiveTurn) {
     const activeTag = document.createElement("span");
@@ -2258,6 +2446,262 @@ function renderSideBoard(
   container.appendChild(economy);
 }
 
+// --- Key Moments Quick-Jump Identification & Rendering ---
+
+function compactCardLabel(name: string): string {
+  const base = name.split(/\s+[–—-]\s+/)[0]?.trim() || name.trim();
+  if (base.length <= 16) return base;
+  return `${base.slice(0, 15).trimEnd()}…`;
+}
+
+function parseDamageFromBadge(badge?: string): number | null {
+  if (!badge) return null;
+  const match = /[−-](\d{2,4})/.exec(badge);
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function identifyKeyMoments(doc: PalworldBoardcastV1): readonly KeyMoment[] {
+  const candidates: KeyMoment[] = [];
+
+  for (let turnIndex = 0; turnIndex < doc.turns.length; turnIndex += 1) {
+    const turn = doc.turns[turnIndex]!;
+    const steps = getTurnSteps(turn);
+
+    let totalKoTargets = 0;
+    let maxStepKoCount = 0;
+    let bestKoStepIdx = -1;
+    let bestKoDamage = 0;
+    let bestKoHeadline = "";
+    let bestKoSide: PalworldPlayerSide = turn.activePlayer;
+    let bestKoTime = turn.tStartSec;
+
+    let bestDamageStepIdx = -1;
+    let bestDamageBadge = "";
+    let bestDamageHeadline = "";
+    let bestDamageSide: PalworldPlayerSide = turn.activePlayer;
+    let bestDamageTime = turn.tStartSec;
+
+    let bestMajorPalScore = 0;
+    let bestMajorPalName = "";
+    let bestMajorPalStepIdx = -1;
+    let bestMajorPalSide: PalworldPlayerSide = turn.activePlayer;
+    let bestMajorPalTime = turn.tStartSec;
+    let palDeployCount = 0;
+    let eventCastCount = 0;
+    let koEventFallbackCount = 0;
+
+    for (let sIdx = 0; sIdx < steps.length; sIdx += 1) {
+      const step = steps[sIdx]!;
+      const targets = step.targets ?? [];
+      const koTargets = targets.filter((t) => t.kind === "ko");
+      if (koTargets.length > 0) {
+        totalKoTargets += koTargets.length;
+        let stepMaxDmg = 0;
+        for (const kt of koTargets) {
+          const dmg = parseDamageFromBadge(kt.badge);
+          if (dmg !== null && dmg > stepMaxDmg) stepMaxDmg = dmg;
+        }
+        if (
+          koTargets.length > maxStepKoCount ||
+          (koTargets.length === maxStepKoCount && stepMaxDmg > bestKoDamage) ||
+          bestKoStepIdx < 0
+        ) {
+          maxStepKoCount = Math.max(maxStepKoCount, koTargets.length);
+          bestKoDamage = Math.max(bestKoDamage, stepMaxDmg);
+          bestKoStepIdx = sIdx;
+          bestKoHeadline = step.headline;
+          bestKoSide = step.side;
+          bestKoTime = step.tSec;
+        }
+      } else {
+        const combatTarget = targets.find((t) => t.kind === "damage" || t.kind === "effect");
+        if (combatTarget && bestDamageStepIdx < 0) {
+          bestDamageStepIdx = sIdx;
+          bestDamageBadge = combatTarget.badge?.trim() || "Combat";
+          bestDamageHeadline = step.headline;
+          bestDamageSide = step.side;
+          bestDamageTime = step.tSec;
+        }
+      }
+    }
+
+    for (let evIdx = 0; evIdx < turn.events.length; evIdx += 1) {
+      const ev = turn.events[evIdx]!;
+      if (ev.note === "ko_or_left") {
+        koEventFallbackCount += 1;
+      }
+      if (ev.kind === "event_cast") {
+        eventCastCount += 1;
+      }
+      if (ev.kind === "pal_deployed" && ev.cardId) {
+        palDeployCount += 1;
+        const meta = resolveCardMeta(ev.cardId, ev.cardName);
+        const power = meta.power ?? 0;
+        const cost = meta.cost ?? 0;
+        const strike = meta.strike ?? 0;
+        const isMajor = power >= 600 || cost >= 4 || strike >= 2;
+        if (isMajor) {
+          const palScore = 35 + Math.min(20, Math.floor(power / 50)) + (strike >= 2 ? 8 : 0);
+          if (palScore > bestMajorPalScore) {
+            bestMajorPalScore = palScore;
+            bestMajorPalName = compactCardLabel(meta.name);
+            const matchedStep = steps.findIndex((s) => s.eventIndex === evIdx);
+            bestMajorPalStepIdx = matchedStep >= 0 ? matchedStep : 0;
+            bestMajorPalSide = ev.side;
+            bestMajorPalTime = ev.tSec;
+          }
+        }
+      }
+    }
+
+    let score = 0;
+    if (maxStepKoCount >= 2) {
+      score += 120 + 25 * (maxStepKoCount - 1);
+    }
+    if (totalKoTargets > 0) {
+      score += 80 * Math.min(totalKoTargets, 3) + Math.min(30, Math.floor(bestKoDamage / 40));
+    } else if (koEventFallbackCount > 0) {
+      score += 55 * Math.min(koEventFallbackCount, 2);
+    }
+    if (bestDamageStepIdx >= 0) {
+      score += 32;
+    }
+    if (bestMajorPalScore > 0) {
+      score += bestMajorPalScore;
+    } else if (palDeployCount >= 2) {
+      score += 24;
+    }
+    if (eventCastCount > 0) {
+      score += 10;
+    }
+
+    if (score < 32) continue;
+
+    // Slight tie-breaker toward later, higher-stakes turns.
+    score += turnIndex * 0.1;
+
+    const hasKo = totalKoTargets > 0 || koEventFallbackCount > 0;
+    let tag: string;
+    let stepIndex = 0;
+    let side: PalworldPlayerSide = turn.activePlayer;
+    let tSec = turn.tStartSec;
+    let headline = `Turn ${turn.turnNumber}`;
+
+    if (totalKoTargets > 0) {
+      const koTotal = Math.max(maxStepKoCount, totalKoTargets);
+      if (koTotal >= 2) {
+        tag = `${koTotal}× KO`;
+      } else if (bestKoDamage > 0) {
+        tag = `−${bestKoDamage} KO`;
+      } else {
+        tag = "KO";
+      }
+      stepIndex = bestKoStepIdx >= 0 ? bestKoStepIdx : 0;
+      side = bestKoSide;
+      tSec = bestKoTime;
+      headline = bestKoHeadline || tag;
+    } else if (koEventFallbackCount > 0) {
+      tag = koEventFallbackCount >= 2 ? `${koEventFallbackCount}× KO` : "KO";
+      const koEvIdx = turn.events.findIndex((e) => e.note === "ko_or_left");
+      const matchedStep = koEvIdx >= 0 ? steps.findIndex((s) => s.eventIndex === koEvIdx) : -1;
+      stepIndex = matchedStep >= 0 ? matchedStep : 0;
+      const koEv = koEvIdx >= 0 ? turn.events[koEvIdx]! : null;
+      side = turn.activePlayer;
+      tSec = koEv?.tSec ?? turn.tStartSec;
+      headline = koEv?.summary ?? tag;
+    } else if (bestMajorPalScore > 0) {
+      tag = bestMajorPalName;
+      stepIndex = bestMajorPalStepIdx >= 0 ? bestMajorPalStepIdx : 0;
+      side = bestMajorPalSide;
+      tSec = bestMajorPalTime;
+      headline = `${bestMajorPalName} deployed`;
+    } else {
+      tag = bestDamageBadge || "Combat";
+      stepIndex = bestDamageStepIdx >= 0 ? bestDamageStepIdx : 0;
+      side = bestDamageSide;
+      tSec = bestDamageTime;
+      headline = bestDamageHeadline || tag;
+    }
+
+    candidates.push({
+      turnIndex,
+      turnNumber: turn.turnNumber,
+      stepIndex: steps.length > 0 ? Math.max(0, Math.min(steps.length - 1, stepIndex)) : -1,
+      side,
+      isKo: hasKo,
+      tag,
+      tSec,
+      tooltip: `Turn ${turn.turnNumber} · ${formatTime(tSec)} · ${headline}`,
+      score,
+    });
+  }
+
+  return candidates
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .sort((a, b) => a.turnIndex - b.turnIndex);
+}
+
+function renderKeyMoments(): void {
+  clearEl(keyMomentsListEl);
+  if (!currentBoardcast || currentBoardcast.turns.length === 0) {
+    keyMomentsBarEl.hidden = true;
+    return;
+  }
+
+  const moments = identifyKeyMoments(currentBoardcast);
+  if (moments.length === 0) {
+    keyMomentsBarEl.hidden = true;
+    return;
+  }
+
+  keyMomentsBarEl.hidden = false;
+  for (const moment of moments) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive = moment.turnIndex === activeTurnIndex;
+    btn.className = `key-moment-btn${moment.isKo ? " is-ko" : ""}${isActive ? " is-active" : ""}`;
+    btn.title = moment.tooltip;
+    if (isActive) {
+      btn.setAttribute("aria-current", "step");
+    }
+
+    const dot = document.createElement("span");
+    dot.className = `key-moment-dot ${moment.isKo ? "is-ko" : `side-${moment.side}`}`;
+    dot.setAttribute("aria-hidden", "true");
+    btn.appendChild(dot);
+
+    const turnSpan = document.createElement("span");
+    turnSpan.className = "key-moment-turn";
+    turnSpan.textContent = `T${moment.turnNumber}`;
+    btn.appendChild(turnSpan);
+
+    const sep = document.createElement("span");
+    sep.className = "key-moment-sep";
+    sep.setAttribute("aria-hidden", "true");
+    sep.textContent = "·";
+    btn.appendChild(sep);
+
+    const tagSpan = document.createElement("span");
+    tagSpan.className = "key-moment-tag";
+    tagSpan.textContent = moment.tag;
+    btn.appendChild(tagSpan);
+
+    btn.addEventListener("click", () => {
+      selectTurn(moment.turnIndex, {
+        seekVideo: true,
+        scrollChip: true,
+        announceTurn: true,
+        ...(moment.stepIndex >= 0 ? { stepIndex: moment.stepIndex } : {}),
+      });
+    });
+
+    keyMomentsListEl.appendChild(btn);
+  }
+}
+
 // --- Turn Scrubber (with visual card-art thumbnails), Fork Bar, Event Log, and Decklists ---
 
 function renderTurnStrip(): void {
@@ -2373,6 +2817,7 @@ function renderActiveTurn(): void {
     setLinkState(forkP1Link, null, "Fork turn as P1", true);
     setLinkState(forkP2Link, null, "Fork as P2", true);
     copyForkBtn.disabled = true;
+    copyPlayLinkBtn.disabled = true;
     boardTurnPill.className = "meta-chip";
     boardTurnPill.textContent = "Turn —";
     renderTimePill("day");
@@ -2389,8 +2834,8 @@ function renderActiveTurn(): void {
   const activeStep =
     activeStepIndex >= 0 && activeStepIndex < steps.length ? steps[activeStepIndex]! : null;
 
-  const p1Board = activeStep ? activeStep.p1 : turn.p1;
-  const p2Board = activeStep ? activeStep.p2 : turn.p2;
+  const p1Board = resolveStepSideBoard(turn.p1, activeStep?.p1);
+  const p2Board = resolveStepSideBoard(turn.p2, activeStep?.p2);
   const p1Name = currentBoardcast.players.p1.trim() || turn.p1.label;
   const p2Name = currentBoardcast.players.p2.trim() || turn.p2.label;
   const activeName = turn.activePlayer === "p1" ? p1Name : p2Name;
@@ -2454,6 +2899,8 @@ function selectStep(nextStepIdx: number, opts: { seekVideo: boolean; announceSte
   activeStepIndex = clamped;
   selectedSlot = null;
   renderActiveTurn();
+  renderKeyMoments();
+  syncUrlParams();
   renderSpotlightForCurrentSelection();
   const step = steps[clamped]!;
   if (opts.seekVideo) {
@@ -2576,6 +3023,8 @@ function renderEventLog(): void {
           activeStepIndex = stepIdx;
           selectedSlot = null;
           renderActiveTurn();
+          renderKeyMoments();
+          syncUrlParams();
         }
       }
       seekActiveStream(ev.tSec);
@@ -2598,6 +3047,8 @@ function renderInferredDeckPanel(): void {
   deckTabP2.setAttribute("aria-pressed", String(activeDeckSide === "p2"));
 
   clearEl(deckListEl);
+  clearEl(deckColorTagsEl);
+  deckColorTagsEl.hidden = true;
   if (!currentBoardcast) {
     deckPlayerNameEl.textContent = activeDeckSide === "p1" ? "Player 1" : "Player 2";
     deckSummaryEl.textContent = "0 main · 0 soul";
@@ -2615,6 +3066,13 @@ function renderInferredDeckPanel(): void {
     currentBoardcast.players[activeDeckSide].trim() || (activeDeckSide === "p1" ? "Player 1" : "Player 2");
   const deck = currentBoardcast.inferredDecks[activeDeckSide];
   deckPlayerNameEl.textContent = playerName;
+  const deckColors = resolveDeckColors(currentBoardcast, activeDeckSide);
+  if (deckColors.length > 0) {
+    for (const colorName of deckColors) {
+      deckColorTagsEl.appendChild(createDeckColorTagElement(colorName));
+    }
+    deckColorTagsEl.hidden = false;
+  }
   deckSummaryEl.textContent = `${deck.totalMainCopies} main · ${deck.totalSoulCopies} soul`;
 
   const entries = [...deck.main, ...deck.soul];
@@ -2663,17 +3121,24 @@ function renderInferredDeckPanel(): void {
 
 function selectTurn(
   index: number,
-  opts: { seekVideo: boolean; scrollChip: boolean; announceTurn: boolean },
+  opts: { seekVideo: boolean; scrollChip: boolean; announceTurn: boolean; stepIndex?: number },
 ): void {
   if (!currentBoardcast || currentBoardcast.turns.length === 0) return;
   const clamped = Math.max(0, Math.min(currentBoardcast.turns.length - 1, index));
   activeTurnIndex = clamped;
   const turn = currentBoardcast.turns[activeTurnIndex]!;
-  activeStepIndex = getDefaultStepIndexForTurn(turn);
+  const steps = getTurnSteps(turn);
+  if (opts.stepIndex !== undefined && steps.length > 0) {
+    activeStepIndex = Math.max(0, Math.min(steps.length - 1, opts.stepIndex));
+  } else {
+    activeStepIndex = getDefaultStepIndexForTurn(turn);
+  }
   selectedSlot = null;
 
   renderTurnStrip();
+  renderKeyMoments();
   renderActiveTurn();
+  syncUrlParams();
   if (editMode) {
     renderSpotlightForCurrentSelection();
   }
@@ -2687,7 +3152,6 @@ function selectTurn(
     });
   }
   if (opts.seekVideo) {
-    const steps = getTurnSteps(turn);
     const seekT = activeStepIndex >= 0 && steps[activeStepIndex] ? steps[activeStepIndex]!.tSec : turn.tStartSec;
     seekActiveStream(seekT);
   }
@@ -2699,6 +3163,19 @@ function selectTurn(
 
 // --- Multi-Match Library Selector ---
 
+function findLibraryMatchBySlug(slug: string | null): LibraryEntry | null {
+  if (!slug) return null;
+  const trimmed = slug.trim();
+  if (!trimmed) return null;
+  const exact = libraryMatches.find((m) => m.id === trimmed);
+  if (exact) return exact;
+  const lower = trimmed.toLowerCase();
+  const ci = libraryMatches.find((m) => m.id.toLowerCase() === lower);
+  if (ci) return ci;
+  const normalized = slugifyMatchId(trimmed).toLowerCase();
+  return libraryMatches.find((m) => slugifyMatchId(m.id).toLowerCase() === normalized) ?? null;
+}
+
 function renderLibrarySelector(): void {
   clearEl(librarySelectEl);
   if (libraryMatches.length <= 1) {
@@ -2706,11 +3183,15 @@ function renderLibrarySelector(): void {
     matchTitleEl.hidden = false;
     return;
   }
+  const currentSlug = currentBoardcast ? slugifyMatchId(currentBoardcast.id) : null;
   for (const m of libraryMatches) {
     const opt = document.createElement("option");
     opt.value = m.dataUrl;
     opt.textContent = m.turns ? `${m.title} (${m.turns}T)` : m.title;
-    if (currentBoardcast && currentBoardcast.id === m.id) {
+    if (
+      currentBoardcast &&
+      (m.id === activeMatchSlug || m.id === currentBoardcast.id || m.id === currentSlug)
+    ) {
       opt.selected = true;
     }
     librarySelectEl.appendChild(opt);
@@ -2751,7 +3232,11 @@ function isValidBoardcastDoc(raw: unknown): raw is PalworldBoardcastV1 {
   return true;
 }
 
-function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): void {
+function loadBoardcastDocument(
+  doc: PalworldBoardcastV1,
+  originLabel: string,
+  explicitMatchSlug?: string | null,
+): void {
   originalBoardcast = structuredClone(doc);
   currentBoardcast = structuredClone(doc);
   pinnedCardId = null;
@@ -2759,6 +3244,11 @@ function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): v
   selectedSlot = null;
   hasUnsavedEdits = false;
   lifeOverrides.clear();
+
+  const matchedLib =
+    (explicitMatchSlug ? findLibraryMatchBySlug(explicitMatchSlug) : null) ??
+    findLibraryMatchBySlug(doc.id);
+  activeMatchSlug = explicitMatchSlug ?? matchedLib?.id ?? (slugifyMatchId(doc.id) || null);
 
   matchTitleEl.textContent = doc.title || doc.id || "Palworld TCG Replay";
   document.title = `${matchTitleEl.textContent} · Palworld Boardcast`;
@@ -2774,42 +3264,96 @@ function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): v
   deckTabP1.textContent = "P1";
   deckTabP2.textContent = "P2";
 
-  const initialIdx =
-    Number.isInteger(initialTurnParam) && initialTurnParam >= 1
-      ? Math.max(
-          0,
-          doc.turns.findIndex((t) => t.turnNumber === initialTurnParam),
-        )
-      : 0;
+  const targetTurn = pendingInitialTurn;
+  const targetStep = pendingInitialStep;
+  pendingInitialTurn = null;
+  pendingInitialStep = null;
+
+  const matchedTurnIdx =
+    targetTurn !== null
+      ? doc.turns.findIndex((t) => t.turnNumber === targetTurn)
+      : -1;
+  const initialIdx = matchedTurnIdx >= 0 ? matchedTurnIdx : 0;
   activeTurnIndex = Math.min(Math.max(0, initialIdx), Math.max(0, doc.turns.length - 1));
   const initialTurn = doc.turns[activeTurnIndex];
-  activeStepIndex = initialTurn ? getDefaultStepIndexForTurn(initialTurn) : -1;
+  const initialSteps = initialTurn ? getTurnSteps(initialTurn) : [];
+  if (targetStep !== null && initialSteps.length > 0) {
+    activeStepIndex = Math.max(0, Math.min(initialSteps.length - 1, targetStep - 1));
+  } else {
+    activeStepIndex = initialTurn ? getDefaultStepIndexForTurn(initialTurn) : -1;
+  }
+
+  const initialStepObj =
+    activeStepIndex >= 0 && activeStepIndex < initialSteps.length ? initialSteps[activeStepIndex]! : null;
+  const initialClockSec = initialStepObj?.tSec ?? initialTurn?.tStartSec ?? 0;
+  if (targetTurn !== null || targetStep !== null) {
+    ignoreVideoSyncUntilMs = performance.now() + 2200;
+  }
 
   syncEditorBarInputs();
   syncEditorUiState();
   setupVideoSource(doc);
   renderTurnStrip();
+  renderKeyMoments();
   renderActiveTurn();
   renderInferredDeckPanel();
   renderLibrarySelector();
-  updateStreamClockDisplay(initialTurn?.tStartSec ?? 0);
+  updateStreamClockDisplay(initialClockSec);
+  syncUrlParams();
 
-  setStatus("ready", `${doc.turns.length} turns · ${originLabel}`);
+  if (activeTurnIndex > 0) {
+    const activeChip = turnStripEl.querySelector<HTMLButtonElement>(".turn-chip.is-active");
+    activeChip?.scrollIntoView({
+      behavior: "auto",
+      inline: "center",
+      block: "nearest",
+    });
+  }
+  if (activeStreamMode === "video" && initialClockSec > 0) {
+    localVideo.addEventListener(
+      "loadedmetadata",
+      () => {
+        seekActiveStream(initialClockSec);
+      },
+      { once: true },
+    );
+  }
+
+  statusBadge.title = originLabel;
+  setStatus("ready", `${doc.turns.length} turns`);
   announce(`Loaded ${matchTitleEl.textContent} with ${doc.turns.length} turns.`);
 }
 
-async function copyWithFeedback(button: HTMLButtonElement, text: string, doneLabel: string): Promise<void> {
-  const original = button.textContent ?? "";
+async function copyWithFeedback(
+  button: HTMLButtonElement,
+  text: string,
+  doneLabel: string,
+  labelEl?: HTMLElement,
+): Promise<void> {
+  const targetEl = labelEl ?? button;
+  const prevTimer = copyResetTimers.get(button);
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer);
+    copyResetTimers.delete(button);
+  }
+  const original = copyOriginalLabels.get(button) ?? targetEl.textContent ?? "";
+  copyOriginalLabels.set(button, original);
+
   try {
     await navigator.clipboard.writeText(text);
-    button.textContent = doneLabel;
+    button.setAttribute("data-copied", "");
+    targetEl.textContent = doneLabel;
     announce(doneLabel);
-    if (copyResetTimer !== null) window.clearTimeout(copyResetTimer);
-    copyResetTimer = window.setTimeout(() => {
-      button.textContent = original;
-      copyResetTimer = null;
+    const timer = window.setTimeout(() => {
+      button.removeAttribute("data-copied");
+      targetEl.textContent = copyOriginalLabels.get(button) ?? original;
+      copyOriginalLabels.delete(button);
+      copyResetTimers.delete(button);
     }, 1600);
+    copyResetTimers.set(button, timer);
   } catch (err) {
+    button.removeAttribute("data-copied");
+    copyOriginalLabels.delete(button);
     setStatus("error", `Clipboard error: ${String(err)}`);
   }
 }
@@ -2822,33 +3366,42 @@ async function loadFromFile(file: File): Promise<void> {
       setStatus("error", "Invalid PalworldBoardcastV1 JSON");
       return;
     }
-    loadBoardcastDocument(parsed, file.name);
+    pendingInitialTurn = null;
+    pendingInitialStep = null;
+    loadBoardcastDocument(parsed, file.name, null);
   } catch (err) {
     setStatus("error", `Failed to parse JSON: ${String(err)}`);
   }
 }
 
-async function fetchInitialBoardcast(url: string, label: string, silent404: boolean): Promise<void> {
+async function fetchInitialBoardcast(
+  url: string,
+  label: string,
+  silent404: boolean,
+  explicitMatchSlug?: string | null,
+): Promise<boolean> {
   try {
     const resp = await fetch(url);
     if (!resp.ok) {
       if (silent404 && resp.status === 404) {
         setStatus("idle", "Load boardcast.json");
-        return;
+        return false;
       }
       setStatus("error", `HTTP ${resp.status} loading ${label}`);
-      return;
+      return false;
     }
     const parsed: unknown = await resp.json();
     if (!isValidBoardcastDoc(parsed)) {
       setStatus("error", `Invalid Boardcast schema from ${label}`);
-      return;
+      return false;
     }
-    loadBoardcastDocument(parsed, label);
+    loadBoardcastDocument(parsed, label, explicitMatchSlug);
+    return true;
   } catch (err) {
     if (!silent404) {
       setStatus("error", `Load failed: ${String(err)}`);
     }
+    return false;
   }
 }
 
@@ -2858,7 +3411,9 @@ librarySelectEl.addEventListener("change", () => {
   const url = librarySelectEl.value;
   if (url && isSafeMediaUrl(url)) {
     const match = libraryMatches.find((m) => m.dataUrl === url);
-    void fetchInitialBoardcast(url, match?.id ?? "match.json", false);
+    pendingInitialTurn = null;
+    pendingInitialStep = null;
+    void fetchInitialBoardcast(url, match?.id ?? "match.json", false, match?.id ?? null);
   }
 });
 
@@ -2944,6 +3499,12 @@ prevStepBtn.addEventListener("click", () => {
 
 nextStepBtn.addEventListener("click", () => {
   selectStep(activeStepIndex + 1, { seekVideo: true, announceStep: true });
+});
+
+copyPlayLinkBtn.addEventListener("click", () => {
+  if (!currentBoardcast || currentBoardcast.turns.length === 0) return;
+  syncUrlParams();
+  void copyWithFeedback(copyPlayLinkBtn, window.location.href, "Copied link", copyPlayLinkLabelEl);
 });
 
 eventsScopeTurnBtn.addEventListener("click", () => {
@@ -3038,11 +3599,33 @@ if (typeof ResizeObserver === "function") {
 
 // Initialize default time pill icon on boot
 renderTimePill("day");
-void fetchLibraryManifest();
 
-// Boot: load `?data=` if given, else probe `/boardcast-data.json` from `serve.mjs --boardcast`.
-if (initialDataUrl && isSafeMediaUrl(initialDataUrl)) {
-  void fetchInitialBoardcast(initialDataUrl, initialDataUrl, false);
-} else {
-  void fetchInitialBoardcast("/boardcast-data.json", "boardcast-data.json", true);
+// Boot: load `?data=` if given, else resolve `/boardcast-library.json` (honoring `?match=<slug>`),
+// falling back to `/boardcast-data.json` from `serve.mjs --boardcast`.
+async function bootBoardcast(): Promise<void> {
+  if (initialDataUrl && isSafeMediaUrl(initialDataUrl)) {
+    void fetchLibraryManifest();
+    await fetchInitialBoardcast(initialDataUrl, initialDataUrl, false);
+    return;
+  }
+
+  await fetchLibraryManifest();
+
+  if (initialMatchParam) {
+    const matched = findLibraryMatchBySlug(initialMatchParam);
+    if (matched && isSafeMediaUrl(matched.dataUrl)) {
+      await fetchInitialBoardcast(matched.dataUrl, matched.id, false, matched.id);
+      return;
+    }
+  }
+
+  const loadedDefault = await fetchInitialBoardcast("/boardcast-data.json", "boardcast-data.json", true);
+  if (!loadedDefault && libraryMatches.length > 0) {
+    const first = libraryMatches[0]!;
+    if (isSafeMediaUrl(first.dataUrl)) {
+      await fetchInitialBoardcast(first.dataUrl, first.id, false, first.id);
+    }
+  }
 }
+
+void bootBoardcast();

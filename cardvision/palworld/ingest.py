@@ -205,6 +205,8 @@ def _run_infer_bidirectional(
         str(release_path),
         "--board-graph",
         "--bidirectional",
+        "--top-k",
+        "5",
     ]
     if spatial_path is not None:
         cmd.extend(["--spatial", str(spatial_path)])
@@ -249,7 +251,7 @@ def ingest_palworld_match(
     p1_label: str = "Player 1",
     p2_label: str = "Player 2",
     workdir: Path | None = None,
-    min_turn_gap_sec: float = 12.0,
+    min_turn_gap_sec: float = 20.0,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> PalworldIngestSummary:
     """Ingest a YouTube URL, local video, or frame directory into a compact ``PalworldBoardcastV1`` JSON."""

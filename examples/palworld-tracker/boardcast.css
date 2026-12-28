@@ -174,7 +174,8 @@ body {
   align-items: center;
   gap: 8px;
   min-inline-size: 0;
-  flex: 1 1 240px;
+  flex: 1 1 260px;
+  overflow: hidden;
 }
 
 .brand-mark {
@@ -214,11 +215,14 @@ body {
 .library-select-wrap {
   display: inline-flex;
   align-items: center;
+  min-inline-size: 0;
+  flex: 0 1 260px;
 }
 
 .library-select {
   block-size: 32px;
-  max-inline-size: 280px;
+  inline-size: 100%;
+  max-inline-size: 260px;
   padding: 0 10px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border-strong);
@@ -813,6 +817,117 @@ body {
   border-color: var(--surface-3);
 }
 
+/* Key Moments Quick-Jump Bar */
+.key-moments-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--border);
+  min-inline-size: 0;
+}
+
+.key-moments-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.key-moments-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.key-moment-btn {
+  min-block-size: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-tag);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition:
+    background-color var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease),
+    transform 120ms var(--ease);
+}
+
+.key-moment-btn:hover {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.key-moment-btn:active {
+  transform: scale(0.98);
+}
+
+.key-moment-btn.is-active {
+  background: var(--surface-3);
+  border-color: rgba(245, 242, 235, 0.32);
+  color: var(--text);
+  box-shadow: var(--top-highlight);
+}
+
+.key-moment-dot {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--muted);
+}
+
+.key-moment-dot.is-ko {
+  background: var(--amber);
+}
+
+.key-moment-dot.side-p1 {
+  background: var(--p1);
+}
+
+.key-moment-dot.side-p2 {
+  background: var(--p2);
+}
+
+.key-moment-turn {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.key-moment-sep {
+  color: var(--muted);
+}
+
+.key-moment-tag {
+  font-variant-numeric: tabular-nums;
+}
+
+.key-moment-btn.is-ko .key-moment-tag {
+  color: var(--amber);
+}
+
 /* Primary Workspace */
 .main-layout {
   display: flex;
@@ -959,6 +1074,7 @@ body {
 
 .callout-controls {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -971,6 +1087,27 @@ body {
 .callout-controls .ui-icon {
   inline-size: 14px;
   block-size: 14px;
+}
+
+.copy-link-btn {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-secondary);
+}
+
+.copy-link-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.copy-link-btn[data-copied] {
+  border-color: rgba(76, 195, 138, 0.42);
+  color: var(--positive);
+}
+
+.copy-link-btn[data-copied] .ui-icon {
+  color: var(--positive);
 }
 
 .callout-body {
@@ -1191,9 +1328,69 @@ body {
 
 .side-id {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-inline-size: 0;
+}
+
+/* Quiet deck color tags with 6px indicator dots */
+.deck-color-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.deck-color-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-tag);
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.deck-color-dot {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--muted);
+}
+
+.deck-color-dot.color-purple {
+  background: #a78bfa;
+}
+
+.deck-color-dot.color-blue {
+  background: #5b9cf0;
+}
+
+.deck-color-dot.color-red {
+  background: #d96b6b;
+}
+
+.deck-color-dot.color-green {
+  background: #4cc38a;
+}
+
+.deck-color-dot.color-yellow {
+  background: #e2b857;
+}
+
+.deck-color-dot.color-white {
+  background: #d8d4cb;
+}
+
+.deck-color-dot.color-black {
+  background: #6e717a;
 }
 
 .side-dot {
@@ -1981,9 +2178,18 @@ body {
 /* Inferred Decklists (aligned card names + right-aligned tabular counts) */
 .deck-meta-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.deck-player-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
 }
 
 .deck-player-name {
@@ -2073,12 +2279,14 @@ body {
 /* Legacy WebKit scrollbar fallback */
 @supports not (scrollbar-color: auto) {
   .turn-strip,
+  .key-moments-list,
   .event-log,
   .deck-list {
     scrollbar-width: auto;
   }
 
   .turn-strip::-webkit-scrollbar,
+  .key-moments-list::-webkit-scrollbar,
   .event-log::-webkit-scrollbar,
   .deck-list::-webkit-scrollbar {
     inline-size: 6px;
@@ -2086,6 +2294,7 @@ body {
   }
 
   .turn-strip::-webkit-scrollbar-thumb,
+  .key-moments-list::-webkit-scrollbar-thumb,
   .event-log::-webkit-scrollbar-thumb,
   .deck-list::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
@@ -2093,6 +2302,7 @@ body {
   }
 
   .turn-strip::-webkit-scrollbar-track,
+  .key-moments-list::-webkit-scrollbar-track,
   .event-log::-webkit-scrollbar-track,
   .deck-list::-webkit-scrollbar-track {
     background: transparent;
@@ -2129,7 +2339,8 @@ body {
     min-block-size: 40px;
   }
 
-  .mini-btn {
+  .mini-btn,
+  .key-moment-btn {
     min-block-size: 36px;
   }
 
@@ -2162,6 +2373,8 @@ body {
   .side-board,
   .board-card,
   .turn-chip,
+  .key-moment-btn,
+  .deck-color-tag,
   .btn,
   .mini-btn,
   .editor-input,
@@ -2173,6 +2386,7 @@ body {
   }
 
   .turn-chip.is-active,
+  .key-moment-btn.is-active,
   .board-card.is-selected,
   .btn.is-active {
     outline: 2px solid Highlight;
