@@ -48,6 +48,8 @@ def _build_bank_arguments(parser: argparse.ArgumentParser) -> None:
                         help="record this accept threshold in the bank, for runtimes that read it there")
     parser.add_argument("--contract",
                         help="preprocessing contract id (e.g. full128, dinov2_224; default: base bank's or full128)")
+    parser.add_argument("--views", type=int, default=None,
+                        help="views per card to average (default: 16; pass 1 for 1-view clean DINOv2 banks)")
     parser.add_argument("--skip-missing-art", action="store_true",
                         help="leave out cards whose image is not found, instead of stopping")
     parser.add_argument("--dedupe-canonical", action="store_true",
@@ -100,8 +102,11 @@ def _build_bank(args: argparse.Namespace) -> int:
 
         contract = args.contract or (declared_contract(base) if base is not None else None) or FULL128
         session = create_session(args.recognizer)
+        from cardvision.bank.views import VIEWS_PER_CARD
         build = build_bank(catalog, args.art, session, model=model, version=args.version, base=base,
-                           tau=args.tau, contract=contract, skip_missing_art=args.skip_missing_art,
+                           tau=args.tau, contract=contract,
+                           views=VIEWS_PER_CARD if args.views is None else args.views,
+                           skip_missing_art=args.skip_missing_art,
                            reembed_unrecorded=args.reembed_unrecorded,
                            dedupe_canonical=args.dedupe_canonical,
                            dedupe_sim=DEFAULT_DEDUPE_SIM if args.dedupe_sim is None else args.dedupe_sim,

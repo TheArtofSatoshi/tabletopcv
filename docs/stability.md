@@ -15,7 +15,7 @@ These are the public surface: changed only as [versioning](#versioning) and
   `convert-release`, `make-composites`, `fetch-textures`, `train-recognizer`, `train-detector`,
   `export`, `evaluate`, `calibrate`, `check-refresh`, `build-features`, `pack-features`,
   `validate-manifest`, `fetch`, `record-reachable` and `assign-roles`. `cdn`, `refresh`,
-  `build-spatial` and `pack` are [experimental](#experimental) and not part of this promise. Report text meant for
+  `build-spatial`, `pack` and `palworld` are [experimental](#experimental) and not part of this promise. Report text meant for
   people may be reworded; the object `next --json` prints keeps its fields and ids, and changes
   its `schemaVersion` when its shape changes.
 - **The files a release is made of:**
@@ -97,6 +97,8 @@ a minor release** (0.X.0), not only at 1.0. The changelog names each change.
   `SPATIAL_OPTIONS`, `FOCUS_ONLY_OPTIONS`, and the browser `SpatialStage` / `parseSpatialIndex` / `Pipeline.setSpatial` API.
 - **`tabletopcv pack`** (`build` and `verify`), and the portable Game Pack v1 manifest schema
   (`tabletopcv-pack.json`, [pack-spec.md](pack-spec.md)).
+- **`tabletopcv palworld`** (`export-catalog` and `build-pack`), for exporting bilingual EN+JP
+  Palworld Official Card Game catalogs and building verified universal Game Packs.
 - **4-corner quad detector contract (`13 + C` rows under `arm: "yolox"`):** optional `cls_hand`,
   `nms.polygon: true`, pure-NumPy/TS Polygon NMS and projective homography rectification
   (`cardvision/detect/quad.py`, `browser/src/detector/quad.ts`), `dinov2_224` preprocessing,

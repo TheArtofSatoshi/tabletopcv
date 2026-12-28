@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Stream activation policy for TabletopCV Chrome Mode A v0.1:
+// Stream activation policy for TabletopCV Chrome Extension:
 //   - Twitch: exact normalized category match (0 matches -> idle; 1 match -> active;
 //     >=2 matches -> ambiguous/idle so no hostile pack can hijack another game).
 //     Manual per-tab or per-channel override resolves ties or forces a pack/off.
-//   - YouTube: NEVER auto-activates from video titles in v0.1 (`youtubeTitlePatterns` is ignored).
-//     Activates ONLY from a manual per-tab selection or a remembered per-channel preference.
+//   - YouTube: NEVER silently auto-activates from titles by default (`autoMatchYouTube` defaults
+//     to false). Exposes plain NFKC substring title hints so the popup can show a 1-click
+//     "Activate Palworld TCG" suggestion, or auto-activate when the user explicitly opts in.
+
+import { matchStreamTitle } from "@tabletopcv/pack";
 
 import { BUILTIN_TOY_PACK_KEY } from "./constants.js";
 
@@ -15,6 +18,7 @@ export interface MatchablePack {
   readonly displayName: string;
   readonly enabled: boolean;
   readonly twitchCategories: readonly string[];
+  readonly youtubeTitlePatterns?: readonly string[];
 }
 
 /** Remembered per-channel selections keyed by `"yt:<channelId>"` or `"tw:<channelLogin>"`. */
@@ -23,8 +27,12 @@ export type ChannelPackPrefs = Record<string, string>;
 export interface ActivationInput {
   readonly site: WatchSite;
   readonly packs: readonly MatchablePack[];
-  /** Raw Twitch category text (e.g. "Riftbound TCG"), null on YouTube or when absent. */
+  /** Raw Twitch category text (e.g. "Palworld Official Card Game"), null on YouTube or when absent. */
   readonly twitchCategory: string | null;
+  /** Optional YouTube video title for opt-in title matching and popup hints. */
+  readonly youtubeTitle?: string | null;
+  /** Opt-in flag allowing exact 1-pack YouTube title matches to auto-activate (default false). */
+  readonly autoMatchYouTube?: boolean;
   /** Canonical channel key (`"yt:<id>"` or `"tw:<login>"`), or null if unknown. */
   readonly channelKey: string | null;
   /** Explicit per-tab manual selection (`null` = not set, `"off"` = forced off, else `packKey`). */
@@ -34,12 +42,32 @@ export interface ActivationInput {
 }
 
 export type ActivationDecision =
-  | { readonly kind: "active"; readonly packKey: string; readonly reason: "tab-override" | "channel-pref" | "twitch-category" }
+  | {
+      readonly kind: "active";
+      readonly packKey: string;
+      readonly reason: "tab-override" | "channel-pref" | "twitch-category" | "youtube-title";
+    }
   | { readonly kind: "ambiguous"; readonly matchingPackKeys: readonly string[]; readonly twitchCategory: string }
   | { readonly kind: "idle"; readonly reason: "forced-off" | "youtube-manual-only" | "no-twitch-category" | "no-match" };
 
 export function normalizeCategory(value: string): string {
   return value.normalize("NFKC").trim().toLowerCase();
+}
+
+/** Return enabled pack keys whose plain NFKC `youtubeTitlePatterns` match `title` (zero RegEx). */
+export function matchYouTubeTitlePacks(title: string | null | undefined, packs: readonly MatchablePack[]): string[] {
+  const cleanTitle = title?.trim() ?? "";
+  if (!cleanTitle) return [];
+  const matched: string[] = [];
+  for (const pack of packs) {
+    if (!pack.enabled) continue;
+    const patterns = pack.youtubeTitlePatterns ?? [];
+    if (patterns.length === 0) continue;
+    if (matchStreamTitle({ twitchCategories: [], youtubeTitlePatterns: patterns }, { youtubeTitle: cleanTitle })) {
+      matched.push(pack.packKey);
+    }
+  }
+  return matched;
 }
 
 /** Canonical YouTube channel identifier derived from channel href or handle, or null. */
@@ -95,8 +123,22 @@ export function resolveStreamActivation(input: ActivationInput): ActivationDecis
     }
   }
 
-  // 3. YouTube NEVER silently auto-activates from titles in v0.1.
+  // 3. YouTube: manual-only unless the user explicitly opted into YouTube title auto-matching.
   if (input.site === "youtube") {
+    if (input.autoMatchYouTube === true) {
+      const titleMatches = matchYouTubeTitlePacks(input.youtubeTitle, input.packs);
+      if (titleMatches.length === 1) {
+        return { kind: "active", packKey: titleMatches[0]!, reason: "youtube-title" };
+      }
+      if (titleMatches.length >= 2) {
+        return {
+          kind: "ambiguous",
+          matchingPackKeys: titleMatches,
+          twitchCategory: input.youtubeTitle?.trim() ?? "",
+        };
+      }
+      return { kind: "idle", reason: "no-match" };
+    }
     return { kind: "idle", reason: "youtube-manual-only" };
   }
 

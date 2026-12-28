@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// TabletopCV Chrome Mode A v0.1 background service worker.
+// TabletopCV Chrome Extension background service worker.
 //
 // Responsibilities:
-//   - Handle externally_connectable handoff pinned strictly to https://tabletop.cv/* (opens
-//     manager.html?install=... for explicit Consent Card review; NEVER installs silently).
-//   - Serve installed pack metadata (MatchablePack[]) from extension-origin IndexedDB to content
-//     scripts on youtube.com / twitch.tv.
+//   - Handle externally_connectable handoff pinned to https://tabletop.cv/* and
+//     https://palworldcenter.com/* (opens manager.html?install=... for explicit Consent Card
+//     review; NEVER installs silently).
+//   - Serve installed pack metadata (MatchablePack[]) and sanitized card details from
+//     extension-origin IndexedDB to content scripts on youtube.com / twitch.tv.
 //   - Sweep orphaned staged IndexedDB blobs on install/startup and prune channel prefs on removal.
 
-import { EXTERNAL_CONNECTABLE_ORIGIN, STORAGE_KEYS } from "./constants.js";
+import { type CardDetails, extractCatalogDetails } from "./card-details.js";
+import { ALLOWED_EXTERNAL_ORIGINS, BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
 import { openPackDb } from "./db.js";
 import { type InternalMessage, parseExternalSiteMessage } from "./messages.js";
 import { canonicalizePackUrl } from "./pack-verify.js";
@@ -27,7 +29,7 @@ async function openOrFocusExtensionPage(basePath: string, query = ""): Promise<v
   await chrome.tabs.create({ url: fullUrl, active: true });
 }
 
-/** Validate an incoming externally_connectable message strictly against https://tabletop.cv. */
+/** Validate an incoming externally_connectable message strictly against pinned origins. */
 export async function handleExternalSiteMessage(
   rawMessage: unknown,
   senderOrigin: string | undefined,
@@ -36,7 +38,7 @@ export async function handleExternalSiteMessage(
     openManager: (canonicalUrl: string) => Promise<void>;
   },
 ): Promise<Record<string, unknown>> {
-  if (senderOrigin !== EXTERNAL_CONNECTABLE_ORIGIN) {
+  if (!senderOrigin || !ALLOWED_EXTERNAL_ORIGINS.has(senderOrigin)) {
     return { ok: false, error: "origin-not-allowed" };
   }
   const msg = parseExternalSiteMessage(rawMessage);
@@ -63,7 +65,33 @@ async function listMatchablePacks(): Promise<MatchablePack[]> {
       displayName: p.displayName,
       enabled: p.enabled,
       twitchCategories: p.twitchCategories,
+      youtubeTitlePatterns: p.manifest.streamMatchers?.youtubeTitlePatterns ?? [],
     }));
+  } finally {
+    db.close();
+  }
+}
+
+async function loadPackCardDetails(packKey: string): Promise<Record<string, CardDetails>> {
+  if (packKey === BUILTIN_TOY_PACK_KEY) {
+    try {
+      const resp = await fetch(chrome.runtime.getURL("toy/catalog.json"));
+      if (!resp.ok) return {};
+      const raw: unknown = await resp.json();
+      return extractCatalogDetails(raw, null);
+    } catch {
+      return {};
+    }
+  }
+  const db = await openPackDb();
+  try {
+    const active = await db.getActivePackFiles(packKey);
+    if (!active) return {};
+    const text = await active.catalogBlob.text();
+    const raw: unknown = JSON.parse(text);
+    return extractCatalogDetails(raw, active.record.homepage);
+  } catch {
+    return {};
   } finally {
     db.close();
   }
@@ -138,6 +166,12 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         void listMatchablePacks()
           .then((packs) => sendResponse({ ok: true, packs }))
           .catch((err) => sendResponse({ ok: false, error: String(err), packs: [] }));
+        return true;
+      }
+      case "get-pack-details": {
+        void loadPackCardDetails(msg.packKey)
+          .then((details) => sendResponse({ ok: true, details }))
+          .catch((err) => sendResponse({ ok: false, error: String(err), details: {} }));
         return true;
       }
       case "packs-changed": {

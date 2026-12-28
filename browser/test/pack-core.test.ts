@@ -253,11 +253,17 @@ describe("@tabletopcv/core npm package", () => {
       ["examples/web-hover/main.ts", "starter-web-hover.ts"],
       ["examples/broadcast-scanner/scanner.ts", "starter-broadcast-scanner.ts"],
       ["examples/vod-timeline/timeline.ts", "starter-vod-timeline.ts"],
+      ["examples/palworld-tracker/zones.ts", "palworld-tracker/zones.ts"],
+      ["examples/palworld-tracker/match-tracker.ts", "palworld-tracker/match-tracker.ts"],
+      ["examples/palworld-tracker/vod-timeline.ts", "palworld-tracker/vod-timeline.ts"],
+      ["examples/palworld-tracker/overlay.ts", "palworld-tracker/overlay.ts"],
     ] as const;
     for (const [relSrc, destName] of starterFiles) {
       const fullSrc = join(repoRoot, relSrc);
       expect(existsSync(fullSrc), relSrc).toBe(true);
-      writeFileSync(join(consumer, destName), readFileSync(fullSrc, "utf-8"));
+      const destPath = join(consumer, destName);
+      mkdirSync(join(destPath, ".."), { recursive: true });
+      writeFileSync(destPath, readFileSync(fullSrc, "utf-8"));
     }
 
     writeFileSync(

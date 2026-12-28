@@ -28,6 +28,7 @@ from cardvision.import_catalog import cli as import_catalog_cli
 from cardvision.infer import cli as infer_cli
 from cardvision import next_step as next_cli
 from cardvision.pack.commands import COMMANDS as PACK_COMMANDS
+from cardvision.palworld.commands import COMMANDS as PALWORLD_COMMANDS
 from cardvision.refresh import commands as refresh_cli
 from cardvision.train_detector import cli as train_detector_cli
 from cardvision.train_recognizer import cli as train_recognizer_cli
@@ -43,6 +44,7 @@ SUBCOMMANDS: dict[str, Subcommand] = {
     **GEOMETRIC_COMMANDS,  # build-features, pack-features (the optional geometric stage)
     **SPATIAL_COMMANDS,  # build-spatial (compact zero-OpenCV spatial.bin booster)
     **PACK_COMMANDS,  # pack (build and verify portable Game Pack v1 bundles)
+    **PALWORLD_COMMANDS,  # palworld (export Palworld catalog and build verified Palworld packs)
     **CDN_COMMANDS,  # cdn (publishing a release, its settings and card images to a host of your own)
     "check-catalog": (CHECK_CATALOG_SUMMARY, check_catalog_arguments, check_catalog_run),
     "calibrate": (calibrate_cli.SUMMARY, calibrate_cli.add_arguments, calibrate_cli.run),
@@ -63,7 +65,7 @@ SUBCOMMANDS: dict[str, Subcommand] = {
 # (tests/test_cli.py pins it); a command registered but not listed here is shown under "Other".
 GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Start here", ("next", "try", "import-catalog", "check-catalog", "check-bank-art", "build-bank", "infer", "build-release",
-                    "verify-release", "convert-release", "pack", "fetch-weights")),
+                    "verify-release", "convert-release", "pack", "palworld", "fetch-weights")),
     ("Train", ("make-composites", "fetch-textures", "train-recognizer", "train-detector", "export")),
     ("Measure", ("evaluate", "calibrate", "check-refresh", "build-features", "pack-features", "build-spatial")),
     ("Data", ("validate-manifest", "fetch", "record-reachable", "assign-roles")),

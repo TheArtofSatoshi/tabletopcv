@@ -17,6 +17,7 @@
     <section class="status-box">
       <p id="status-line" class="status-line">Checking active tab...</p>
       <p id="detail-line" class="detail-line"></p>
+      <button id="suggest-btn" type="button" class="btn btn-suggest" hidden>Activate detected pack</button>
     </section>
 
     <section id="picker-section" class="picker" hidden>
@@ -28,13 +29,32 @@
       </label>
     </section>
 
+    <section class="prefs-box">
+      <label class="remember">
+        <input id="show-art-check" type="checkbox" />
+        <span>Show card art &amp; rich details in tooltip</span>
+      </label>
+      <label class="remember">
+        <input id="auto-yt-check" type="checkbox" />
+        <span>Auto-activate on matching YouTube titles</span>
+      </label>
+    </section>
+
+    <section id="recent-section" class="recent-section" hidden>
+      <div class="recent-header">
+        <span class="field-label">Recently hovered cards</span>
+        <button id="clear-recent-btn" type="button" class="link-btn">Clear</button>
+      </div>
+      <ul id="recent-list" class="recent-list"></ul>
+    </section>
+
     <div class="actions">
       <button id="toy-btn" type="button" class="btn btn-primary">Test on Toy Table</button>
       <button id="manager-btn" type="button" class="btn btn-secondary">Manage Packs</button>
     </div>
 
     <footer class="footer">
-      Local recognition · names only · zero telemetry
+      Local ONNX vision · Palworld TCG ready · zero telemetry
     </footer>
   </main>
 </body>

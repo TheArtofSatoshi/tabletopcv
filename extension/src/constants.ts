@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared constants and pinned model asset metadata for TabletopCV Chrome Mode A v0.1.
+// Shared constants and pinned model asset metadata for TabletopCV Chrome Extension.
 
 import { PACK_LIMITS, UNIVERSAL_MODEL_PROFILE } from "@tabletopcv/pack";
 
@@ -9,8 +9,13 @@ export const EXT_NAME = "TabletopCV";
 /** Built-in read-only Toy Game pack storage id (never collides with `url:<sha256>` or `local:<uuid>`). */
 export const BUILTIN_TOY_PACK_KEY: string = "builtin:" + "toy-game";
 
-/** Strictly pinned externally_connectable origin for 1-click pack install handoff. */
+/** Strictly pinned externally_connectable origins for 1-click pack install handoff. */
 export const EXTERNAL_CONNECTABLE_ORIGIN = "https://tabletop.cv";
+export const ALLOWED_EXTERNAL_ORIGINS: ReadonlySet<string> = new Set([
+  "https://tabletop.cv",
+  "https://palworldcenter.com",
+  "https://www.palworldcenter.com",
+]);
 
 /** Model profile supported by bundled universal v0.20.0 weights. */
 export const SUPPORTED_MODEL_PROFILE = UNIVERSAL_MODEL_PROFILE;
@@ -37,6 +42,9 @@ export const MODE_A_PARSE_CEILINGS = Object.freeze({
 export const STORAGE_KEYS = Object.freeze({
   enabled: "enabled",
   keepCard: "keepCard",
+  showCardArt: "tabletopcv.showCardArt.v1",
+  autoMatchYouTube: "tabletopcv.autoMatchYouTube.v1",
+  recentCards: "tabletopcv.recentCards.v1",
   channelPrefs: "tabletopcv.channelPrefs.v1",
   packRevision: "tabletopcv.packRevision.v1",
 });

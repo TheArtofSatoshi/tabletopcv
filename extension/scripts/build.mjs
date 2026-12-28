@@ -22,7 +22,11 @@ const browserDist = join(browserRoot, "dist");
 
 export const ALLOWED_PERMISSIONS = new Set(["storage"]);
 export const ALLOWED_HOST_PERMISSIONS = new Set(["https://www.youtube.com/*", "https://www.twitch.tv/*"]);
-export const ALLOWED_EXTERNAL_MATCHES = new Set(["https://tabletop.cv/*"]);
+export const ALLOWED_EXTERNAL_MATCHES = new Set([
+  "https://tabletop.cv/*",
+  "https://palworldcenter.com/*",
+  "https://www.palworldcenter.com/*",
+]);
 
 /** Validate a generated MV3 manifest against all locked Mode A v0.1 security invariants. */
 export function verifyModeAManifest(manifest) {
@@ -41,8 +45,8 @@ export function verifyModeAManifest(manifest) {
     errors.push(`host_permissions must be strictly youtube.com + twitch.tv HTTPS (got ${JSON.stringify(hosts)})`);
   }
   const extMatches = manifest.externally_connectable?.matches ?? [];
-  if (extMatches.length !== 1 || !ALLOWED_EXTERNAL_MATCHES.has(extMatches[0])) {
-    errors.push(`externally_connectable.matches must be pinned to ["https://tabletop.cv/*"]`);
+  if (extMatches.length === 0 || !extMatches.every((m) => ALLOWED_EXTERNAL_MATCHES.has(m))) {
+    errors.push(`externally_connectable.matches must only contain pinned HTTPS origins (got ${JSON.stringify(extMatches)})`);
   }
   const csp = manifest.content_security_policy?.extension_pages ?? "";
   if (csp !== "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'") {

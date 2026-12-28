@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 export const SITE_ORIGIN = "https://tabletop.cv";
 export const EXCLUDED_SIDEBAR_SLUGS = new Set(["cws-reviewer-notes", "overview"]);
 
-/** Curated user-journey sidebar navigation (30 pages across 5 sections). */
+/** Curated user-journey sidebar navigation (31 pages across 5 sections). */
 export const DOCS_NAV = [
   {
     id: "getting-started",
@@ -23,6 +23,7 @@ export const DOCS_NAV = [
       { slug: "start-here", title: "Start Here" },
       { slug: "quickstart", title: "Quickstart" },
       { slug: "your-game", title: "Your Game" },
+      { slug: "palworld", title: "Palworld TCG" },
       { slug: "adapt-your-game", title: "Adapt Your Game" },
     ],
   },

@@ -498,6 +498,7 @@ def build_bank(
     base: Mapping[str, Any] | None = None,
     tau: float | None = None,
     contract: str = FULL128,
+    views: int = VIEWS_PER_CARD,
     skip_missing_art: bool = False,
     reembed_unrecorded: bool = False,
     dedupe_canonical: bool = False,
@@ -529,7 +530,8 @@ def build_bank(
     Raises ``BankBuildError`` when the inputs do not fit together.
     """
     descriptor = preprocessing_descriptor(contract)
-    views = VIEWS_PER_CARD
+    if not _positive_int(views):
+        raise BankBuildError(f"views must be a whole number of at least 1, got {views!r}")
     dim = output_width(session)
 
     base_ids: list[str] = []

@@ -13,7 +13,11 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "@tabletopcv/core": ["./src/core-entry.ts"],
+      "@tabletopcv/core/experimental": ["./src/core-experimental-entry.ts"]
+    }
   },
   "include": ["src", "node", "test", "demo", "score", "vitest.config.ts"]
 }

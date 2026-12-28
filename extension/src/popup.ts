@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Minimal toolbar popup (`popup.html`).
+// Toolbar popup (`popup.html`).
 //
-// Strictly uses `textContent` (zero `innerHTML`) and contains NO file inputs (folder picking
-// lives exclusively in the persistent full-tab Pack Manager `manager.html`).
+// Strictly uses `document.createElement` + `textContent` (zero `innerHTML`) and contains NO file
+// inputs (folder picking lives exclusively in the persistent full-tab Pack Manager `manager.html`).
 
+import { type RecentHoveredCard, sanitizeTrustedHttpsUrl } from "./card-details.js";
 import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
 import type { TabWatchStatus } from "./messages.js";
 import type { ChannelPackPrefs, MatchablePack } from "./stream-match.js";
@@ -17,19 +18,25 @@ function byId<T extends HTMLElement>(id: string): T {
 const statusPill = byId<HTMLElement>("status-pill");
 const statusLine = byId<HTMLElement>("status-line");
 const detailLine = byId<HTMLElement>("detail-line");
+const suggestBtn = byId<HTMLButtonElement>("suggest-btn");
 const pickerSection = byId<HTMLElement>("picker-section");
 const packSelect = byId<HTMLSelectElement>("pack-select");
 const rememberWrap = byId<HTMLElement>("remember-wrap");
 const rememberCheck = byId<HTMLInputElement>("remember-check");
 const rememberLabel = byId<HTMLElement>("remember-label");
+const showArtCheck = byId<HTMLInputElement>("show-art-check");
+const autoYtCheck = byId<HTMLInputElement>("auto-yt-check");
+const recentSection = byId<HTMLElement>("recent-section");
+const recentList = byId<HTMLElement>("recent-list");
+const clearRecentBtn = byId<HTMLButtonElement>("clear-recent-btn");
 const toyBtn = byId<HTMLButtonElement>("toy-btn");
 const managerBtn = byId<HTMLButtonElement>("manager-btn");
 
 let currentTabId: number | null = null;
 let currentStatus: TabWatchStatus | null = null;
 
-function clearSelect(sel: HTMLSelectElement): void {
-  while (sel.firstChild) sel.removeChild(sel.firstChild);
+function clearEl(el: HTMLElement): void {
+  while (el.firstChild) el.removeChild(el.firstChild);
 }
 
 function addOption(sel: HTMLSelectElement, value: string, label: string): void {
@@ -61,16 +68,62 @@ async function saveChannelPref(channelKey: string, packKey: string | null): Prom
   await chrome.storage.local.set({ [STORAGE_KEYS.channelPrefs]: prefs });
 }
 
-async function applySelection(): Promise<void> {
+function renderRecentCards(cards: readonly RecentHoveredCard[]): void {
+  clearEl(recentList);
+  if (cards.length === 0) {
+    recentSection.hidden = true;
+    return;
+  }
+  recentSection.hidden = false;
+  for (const item of cards) {
+    const li = document.createElement("li");
+    li.className = "recent-item";
+
+    const info = document.createElement("div");
+    info.className = "recent-info";
+
+    const name = document.createElement("span");
+    name.className = "recent-name";
+    name.textContent = item.name;
+    info.appendChild(name);
+
+    const metaParts: string[] = [item.cardId];
+    if (item.details?.cost !== null && item.details?.cost !== undefined) metaParts.push(`◇${item.details.cost}`);
+    if (item.details?.power !== null && item.details?.power !== undefined) metaParts.push(`PWR ${item.details.power}`);
+    if (item.details?.durability !== null && item.details?.durability !== undefined) metaParts.push(`DUR ${item.details.durability}`);
+    if (item.details?.strike !== null && item.details?.strike !== undefined) metaParts.push(`STR ${item.details.strike}`);
+    const meta = document.createElement("span");
+    meta.className = "recent-meta";
+    meta.textContent = metaParts.join(" · ");
+    info.appendChild(meta);
+
+    li.appendChild(info);
+
+    const safeHref = sanitizeTrustedHttpsUrl(item.details?.palworldCenterUrl);
+    if (safeHref) {
+      const link = document.createElement("a");
+      link.className = "recent-link";
+      link.href = safeHref;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Card ↗";
+      li.appendChild(link);
+    }
+
+    recentList.appendChild(li);
+  }
+}
+
+async function applySelection(overridePackKey?: string): Promise<void> {
   if (currentTabId === null || !currentStatus) return;
-  const val = packSelect.value;
+  const val = overridePackKey !== undefined ? overridePackKey : packSelect.value;
   const tabPackKey = val === "" ? null : val;
   try {
     await chrome.tabs.sendMessage(currentTabId, { type: "set-tab-pack", packKey: tabPackKey });
   } catch {
     // tab may have navigated
   }
-  if (currentStatus.channelKey) {
+  if (currentStatus.channelKey && overridePackKey === undefined) {
     if (rememberCheck.checked && tabPackKey !== null) {
       await saveChannelPref(currentStatus.channelKey, tabPackKey);
     } else if (!rememberCheck.checked && currentStatus.rememberedPackKey !== null) {
@@ -81,7 +134,19 @@ async function applySelection(): Promise<void> {
 }
 
 async function loadState(): Promise<void> {
-  const [tabs, packs] = await Promise.all([chrome.tabs.query({ active: true, currentWindow: true }), fetchPacks()]);
+  const [tabs, packs, stored] = await Promise.all([
+    chrome.tabs.query({ active: true, currentWindow: true }),
+    fetchPacks(),
+    chrome.storage.local.get([STORAGE_KEYS.showCardArt, STORAGE_KEYS.autoMatchYouTube, STORAGE_KEYS.recentCards]),
+  ]);
+
+  showArtCheck.checked = stored[STORAGE_KEYS.showCardArt] !== false;
+  autoYtCheck.checked = stored[STORAGE_KEYS.autoMatchYouTube] === true;
+  const recent = Array.isArray(stored[STORAGE_KEYS.recentCards])
+    ? (stored[STORAGE_KEYS.recentCards] as RecentHoveredCard[])
+    : [];
+  renderRecentCards(recent);
+
   const tab = tabs[0];
   currentTabId = tab?.id ?? null;
 
@@ -95,24 +160,25 @@ async function loadState(): Promise<void> {
     }
   }
   currentStatus = tabStatus;
+  suggestBtn.hidden = true;
 
   if (!tabStatus) {
     statusPill.className = "pill pill-idle";
     statusPill.textContent = "Standby";
     statusLine.textContent = "Open a YouTube or Twitch video, or test offline on the Toy Table.";
-    detailLine.textContent = "Card names only · zero remote image requests.";
+    detailLine.textContent = "Install the Palworld TCG pack in Manage Packs for rich stats & art.";
     pickerSection.hidden = true;
     return;
   }
 
   pickerSection.hidden = false;
-  clearSelect(packSelect);
-  addOption(packSelect, "", tabStatus.site === "twitch" ? "Auto (Twitch category)" : "Off (no pack active)");
+  clearEl(packSelect);
+  addOption(packSelect, "", tabStatus.site === "twitch" ? "Auto (Twitch category)" : "Auto / Off");
   addOption(packSelect, "off", "Off on this tab");
   addOption(packSelect, BUILTIN_TOY_PACK_KEY, "Toy Card Game (Built-in Demo)");
   for (const p of packs) {
     if (!p.enabled) continue;
-    const tag = tabStatus.matchingPackKeys.includes(p.packKey) ? " ★" : "";
+    const tag = tabStatus.matchingPackKeys.includes(p.packKey) || tabStatus.suggestedPackKey === p.packKey ? " ★" : "";
     addOption(packSelect, p.packKey, `${p.displayName}${tag}`);
   }
 
@@ -126,14 +192,16 @@ async function loadState(): Promise<void> {
     detailLine.textContent =
       tabStatus.site === "twitch" && tabStatus.twitchCategory
         ? `Twitch · ${tabStatus.twitchCategory}`
-        : tabStatus.site === "youtube"
-          ? "YouTube · manual activation"
-          : "Hover cards on the video";
+        : tabStatus.reason === "youtube-title"
+          ? "YouTube · matched video title"
+          : tabStatus.site === "youtube"
+            ? "YouTube · active on this video"
+            : "Hover cards on the video";
   } else if (tabStatus.state === "ambiguous") {
     statusPill.className = "pill pill-warn";
     statusPill.textContent = "Pick pack";
     statusLine.textContent = `${tabStatus.matchingPackKeys.length} packs match — pick one`;
-    detailLine.textContent = tabStatus.twitchCategory ? `Twitch category: ${tabStatus.twitchCategory}` : "Choose which pack to run.";
+    detailLine.textContent = tabStatus.twitchCategory ? `Matched: ${tabStatus.twitchCategory}` : "Choose which pack to run.";
   } else {
     statusPill.className = "pill pill-idle";
     statusPill.textContent = "Idle";
@@ -141,7 +209,13 @@ async function loadState(): Promise<void> {
     detailLine.textContent =
       tabStatus.site === "twitch" && tabStatus.twitchCategory
         ? `Twitch category: ${tabStatus.twitchCategory}`
-        : "YouTube never auto-activates from titles in v0.1.";
+        : tabStatus.suggestedPackName
+          ? `Detected ${tabStatus.suggestedPackName} in video title.`
+          : "Enable Auto-activate below or pick a pack for this channel.";
+    if (tabStatus.suggestedPackKey && tabStatus.suggestedPackName && tabStatus.tabOverride !== "off") {
+      suggestBtn.textContent = `Activate ${tabStatus.suggestedPackName} on this video`;
+      suggestBtn.hidden = false;
+    }
   }
 
   if (tabStatus.channelKey) {
@@ -162,14 +236,30 @@ rememberCheck.addEventListener("change", () => {
   void applySelection();
 });
 
+suggestBtn.addEventListener("click", () => {
+  if (currentStatus?.suggestedPackKey) {
+    void applySelection(currentStatus.suggestedPackKey);
+  }
+});
+
+showArtCheck.addEventListener("change", () => {
+  void chrome.storage.local.set({ [STORAGE_KEYS.showCardArt]: showArtCheck.checked });
+});
+
+autoYtCheck.addEventListener("change", () => {
+  void chrome.storage.local.set({ [STORAGE_KEYS.autoMatchYouTube]: autoYtCheck.checked });
+});
+
+clearRecentBtn.addEventListener("click", () => {
+  void chrome.storage.local.set({ [STORAGE_KEYS.recentCards]: [] }).then(() => renderRecentCards([]));
+});
+
 toyBtn.addEventListener("click", () => {
-  void chrome.runtime.sendMessage({ type: "open-toy-table" });
-  window.close();
+  void chrome.runtime.sendMessage({ type: "open-toy-table" }).then(() => window.close());
 });
 
 managerBtn.addEventListener("click", () => {
-  void chrome.runtime.sendMessage({ type: "open-manager" });
-  window.close();
+  void chrome.runtime.sendMessage({ type: "open-manager" }).then(() => window.close());
 });
 
 void loadState();

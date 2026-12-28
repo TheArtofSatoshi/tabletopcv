@@ -1,0 +1,421 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for Palworld Official Card Game catalog export, identity linking, and rules formatting."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from cardvision import cli
+from cardvision.core.catalog import IDENTITY_PRINTING, load_catalog, parse_catalog
+from cardvision.palworld.catalog_export import (
+    PALWORLD_HOMEPAGE,
+    PALWORLD_TWITCH_CATEGORIES,
+    PALWORLD_YOUTUBE_PATTERNS,
+    build_palworld_catalog_document,
+    export_palworld_catalog,
+    format_rules_text,
+)
+
+
+def _sample_seeds():
+    sets = [
+        {"id": 1, "code": "ETD01", "name": "Dawn of Palpagos Red・Blue", "region": "en", "type": "trial"},
+        {"id": 2, "code": "EBP01", "name": "Dawn of Palpagos", "region": "en", "type": "booster"},
+        {"id": 3, "code": "ETD03", "name": "Eternal Ascent Red・Green", "region": "en", "type": "trial"},
+        {"id": 4, "code": "BP01", "name": "Dawn of Palpagos (JP)", "region": "jp", "type": "booster"},
+        {"id": 5, "code": "PR2026-JP", "name": "PR Cards (2026) (JP)", "region": "jp", "type": "promo"},
+        {"id": 6, "code": "PROMO-NFS", "name": "Palworld Prototype Cards", "region": "en", "type": "promo"},
+    ]
+    cards = [
+        # Canonical Soul (EN) + extra Soul variant (EN) + Soul (JP)
+        {
+            "id": 1,
+            "setId": 1,
+            "cardNumber": "ESOUL-001",
+            "name": "Soul",
+            "nameJp": "ソウル",
+            "slug": "esoul-001-soul",
+            "cardType": "soul",
+            "color": None,
+            "cost": None,
+            "power": None,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": None,
+            "workSuitability": None,
+            "rulesText": "(During your turn, you may rest 3 souls once during the main phase to draw 1 card.)",
+        },
+        {
+            "id": 2,
+            "setId": 1,
+            "cardNumber": "ESOUL-002",
+            "name": "Soul",
+            "nameJp": "ソウル",
+            "slug": "esoul-002-soul",
+            "cardType": "soul",
+            "color": None,
+            "cost": None,
+            "power": None,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": None,
+            "workSuitability": None,
+            "rulesText": "(During your turn, you may rest 3 souls once during the main phase to draw 1 card.)",
+        },
+        {
+            "id": 3,
+            "setId": 4,
+            "cardNumber": "SOUL-001",
+            "name": "ソウル",
+            "nameJp": "ソウル",
+            "slug": "soul-001",
+            "cardType": "soul",
+            "color": None,
+            "cost": None,
+            "power": None,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": None,
+            "workSuitability": None,
+            "rulesText": "",
+        },
+        # Mechanically distinct cards sharing the SAME name (must NOT merge!)
+        {
+            "id": 10,
+            "setId": 2,
+            "cardNumber": "EBP01-011",
+            "name": "Rooby – Brave Sparks",
+            "nameJp": "勇気の炎 – ルビー",
+            "slug": "ebp01-011-rooby",
+            "cardType": "pal",
+            "color": "Red",
+            "cost": 2,
+            "power": 200,
+            "durability": None,
+            "strike": 1,
+            "element": "Fire",
+            "lucky": False,
+            "keywords": ["Serious"],
+            "workSuitability": ["Kindling"],
+            "rulesText": "AUTO@Serious 400 (OnAssign@Choose 1 Pal, and it gets Power@+400 until end of turn.)",
+        },
+        {
+            "id": 11,
+            "setId": 3,
+            "cardNumber": "ETD03-002",
+            "name": "Rooby – Brave Sparks",
+            "nameJp": None,
+            "slug": "etd03-002-rooby",
+            "cardType": "pal",
+            "color": "Red",
+            "cost": 2,
+            "power": 300,
+            "durability": None,
+            "strike": 1,
+            "element": "Fire",
+            "lucky": True,
+            "keywords": [],
+            "workSuitability": ["Kindling"],
+            "rulesText": "",
+        },
+        # Parallel EN printing + matching JP base + matching JP parallel
+        {
+            "id": 12,
+            "setId": 2,
+            "cardNumber": "EBP01-011SR",
+            "name": "Rooby – Brave Sparks",
+            "nameJp": "勇気の炎 – ルビー",
+            "slug": "ebp01-011sr-rooby",
+            "cardType": "pal",
+            "color": "Red",
+            "cost": 2,
+            "power": 200,
+            "durability": None,
+            "strike": 1,
+            "element": "Fire",
+            "lucky": False,
+            "keywords": ["Serious"],
+            "workSuitability": ["Kindling"],
+            "rulesText": "AUTO@Serious 400 (OnAssign@Choose 1 Pal, and it gets Power@+400 until end of turn.)",
+        },
+        {
+            "id": 13,
+            "setId": 4,
+            "cardNumber": "BP01-011",
+            "name": "勇気の炎 – ルビー",
+            "nameJp": "勇気の炎 – ルビー",
+            "slug": "bp01-011",
+            "cardType": "pal",
+            "color": "Red",
+            "cost": 2,
+            "power": 200,
+            "durability": None,
+            "strike": 1,
+            "element": "Fire",
+            "lucky": False,
+            "keywords": ["Serious"],
+            "workSuitability": ["Kindling"],
+            "rulesText": "",
+        },
+        {
+            "id": 14,
+            "setId": 4,
+            "cardNumber": "BP01-011SR",
+            "name": "勇気の炎 – ルビー",
+            "nameJp": "勇気の炎 – ルビー",
+            "slug": "bp01-011sr",
+            "cardType": "pal",
+            "color": "Red",
+            "cost": 2,
+            "power": 200,
+            "durability": None,
+            "strike": 1,
+            "element": "Fire",
+            "lucky": False,
+            "keywords": ["Serious"],
+            "workSuitability": ["Kindling"],
+            "rulesText": "",
+        },
+        # Landscape Structure (EN durability vs JP power)
+        {
+            "id": 20,
+            "setId": 2,
+            "cardNumber": "EBP01-015",
+            "name": "Mounted Machine Gun",
+            "nameJp": "設置型機関銃",
+            "slug": "ebp01-015-mounted-machine-gun",
+            "cardType": "structure",
+            "color": "Red",
+            "cost": 4,
+            "power": None,
+            "durability": 1000,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Handiwork"],
+            "rulesText": "ACT@1Turn@[Consume 2 Material@, assign 1 Pal] Deal 500 Damage@.",
+        },
+        {
+            "id": 21,
+            "setId": 4,
+            "cardNumber": "BP01-015",
+            "name": "設置型機関銃",
+            "nameJp": "設置型機関銃",
+            "slug": "bp01-015",
+            "cardType": "structure",
+            "color": "Red",
+            "cost": 4,
+            "power": 1000,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Handiwork"],
+            "rulesText": "",
+        },
+        # Prototype landscape override (source says gear, should be structure)
+        {
+            "id": 22,
+            "setId": 6,
+            "cardNumber": "PROMO-NFS-012",
+            "name": "Mounted Machine Gun",
+            "nameJp": None,
+            "slug": "promo-nfs-012",
+            "cardType": "gear",
+            "color": None,
+            "cost": None,
+            "power": None,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "",
+        },
+        # JP-only promo + JP parallel
+        {
+            "id": 30,
+            "setId": 5,
+            "cardNumber": "PR-024",
+            "name": "忘却の足取り – トリステップ",
+            "nameJp": "忘却の足取り – トリステップ",
+            "slug": "pr-024",
+            "cardType": "pal",
+            "color": "Green",
+            "cost": 6,
+            "power": 900,
+            "durability": None,
+            "strike": 2,
+            "element": "Grass",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Planting"],
+            "rulesText": "",
+        },
+        {
+            "id": 31,
+            "setId": 5,
+            "cardNumber": "PR-024S",
+            "name": "忘却の足取り – トリステップ",
+            "nameJp": "忘却の足取り – トリステップ",
+            "slug": "pr-024s",
+            "cardType": "pal",
+            "color": "Green",
+            "cost": 6,
+            "power": 900,
+            "durability": None,
+            "strike": 2,
+            "element": "Grass",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Planting"],
+            "rulesText": "",
+        },
+    ]
+    printings = [
+        {"id": c["id"], "cardId": c["id"], "rarity": "SR" if c["cardNumber"].endswith("SR") else "C",
+         "imageUrl": f"/images/cards/{c['cardNumber']}.png",
+         "language": "jp" if c["setId"] in (4, 5) else "en",
+         "isParallel": c["cardNumber"].endswith(("SR", "S"))}
+        for c in cards
+    ]
+    return sets, cards, printings
+
+
+def test_format_rules_text_expands_all_palworld_tokens():
+    raw = (
+        "CONT@Assault\n"
+        "ACT@1Turn@[Consume 2 Material@, assign 1 Pal] Deal 500 Damage@.\n"
+        "AUTO@OnDeploy@OnAssign@OnAttack@Hand@Quick@Your Dragon@Pal gets Power@+400 and Strike@+1 and Durability@+200 "
+        "for each Ingredient@."
+    )
+    formatted = format_rules_text(raw)
+    assert "@" not in formatted
+    assert "[CONT] Assault" in formatted
+    assert "[ACT] [1/Turn] [Consume 2 Material, assign 1 Pal] Deal 500 Damage." in formatted
+    assert "[AUTO] [On Deploy] [On Assign] [On Attack] [Hand] [Quick]" in formatted
+    assert "Dragon Pal gets Power +400 and Strike +1 and Durability +200 for each Ingredient." in formatted
+
+
+def test_bilingual_catalog_identity_linking_and_landscape_kinds():
+    sets, cards, printings = _sample_seeds()
+    doc, counts = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-palworld.json")
+
+    assert cat.game == "palworld"
+    assert cat.identity == IDENTITY_PRINTING
+    assert cat.kinds["landscape"] == ["structure"]
+    assert counts["total_cards"] == len(cards)
+    assert counts["jp_linked_to_en"] == 4  # SOUL-001, BP01-011, BP01-011SR, BP01-015
+    assert counts["jp_only_identities"] == 1  # PR-024 (with PR-024S linked)
+
+    # All Soul variants share one identity: ESOUL-001.
+    assert cat.same_identity("ESOUL-001", "ESOUL-002")
+    assert cat.same_identity("ESOUL-001", "SOUL-001")
+    assert cat.card("SOUL-001").name == "Soul"
+    assert cat.card("SOUL-001").extra["nameJp"] == "ソウル"
+
+    # Distinct Rooby printings with different Power stay separate identities.
+    assert not cat.same_identity("EBP01-011", "ETD03-002")
+    # EN parallel + JP base + JP parallel all point directly to EBP01-011 (no printing-of-printing chain).
+    assert cat.same_identity("EBP01-011", "EBP01-011SR")
+    assert cat.same_identity("EBP01-011", "BP01-011")
+    assert cat.same_identity("EBP01-011", "BP01-011SR")
+    assert cat.card("BP01-011SR").printing_of == "EBP01-011"
+    assert cat.card("BP01-011").name == "Rooby – Brave Sparks"
+    assert "[AUTO]" in cat.card("BP01-011").extra["rulesText"]
+
+    # Landscape Structure matches across EN durability vs JP power.
+    assert cat.same_identity("EBP01-015", "BP01-015")
+    assert cat.card("EBP01-015").extra["durability"] == 1000
+    assert cat.card("EBP01-015").extra["power"] is None
+    assert cat.card("PROMO-NFS-012").kind == "structure"
+    assert not cat.same_identity("EBP01-015", "PROMO-NFS-012")
+
+    # JP-only promo + parallel share JP identity.
+    assert cat.same_identity("PR-024", "PR-024S")
+    assert cat.card("PR-024").name == "忘却の足取り – トリステップ"
+
+
+def test_export_palworld_catalog_cli_and_overwrite(tmp_path: Path):
+    sets, cards, printings = _sample_seeds()
+    seeds_dir = tmp_path / "src" / "db" / "seeds"
+    seeds_dir.mkdir(parents=True)
+    (seeds_dir / "sets.json").write_text(json.dumps(sets), encoding="utf-8")
+    (seeds_dir / "cards.json").write_text(json.dumps(cards), encoding="utf-8")
+    (seeds_dir / "printings.json").write_text(json.dumps(printings), encoding="utf-8")
+
+    out = tmp_path / "catalog.json"
+    summary = export_palworld_catalog(tmp_path, out, region="all", include_prototypes=False)
+    assert summary.total_cards == len(cards) - 1  # PROMO-NFS-012 excluded
+    loaded = load_catalog(out)
+    assert "PROMO-NFS-012" not in loaded
+    assert loaded.card("EBP01-011").extra["palworldCenterUrl"] == f"{PALWORLD_HOMEPAGE}/cards/ebp01-011-rooby"
+
+    with pytest.raises(FileExistsError):
+        export_palworld_catalog(tmp_path, out)
+
+    code = cli.main(["palworld", "export-catalog", "--source", str(tmp_path), "--out", str(out), "--overwrite"])
+    assert code == 0
+    assert "palworld" in cli.SUBCOMMANDS
+
+
+def test_palworld_stream_matchers_respect_pack_v1_limits():
+    total = len(PALWORLD_TWITCH_CATEGORIES) + len(PALWORLD_YOUTUBE_PATTERNS)
+    assert total <= 10
+    for matcher in (*PALWORLD_TWITCH_CATEGORIES, *PALWORLD_YOUTUBE_PATTERNS):
+        assert len(matcher) >= 4
+
+
+def test_build_bank_supports_custom_views_count(tmp_path: Path):
+    import numpy as np
+    from PIL import Image
+
+    from cardvision.bank.build import build_bank
+
+    art_dir = tmp_path / "art"
+    art_dir.mkdir()
+    Image.fromarray(np.full((64, 48, 3), 180, dtype=np.uint8)).save(art_dir / "P-001.png")
+    cat = parse_catalog(
+        {
+            "game": "palworld",
+            "locale": "en",
+            "cards": [{"id": "P-001", "name": "Test Pal", "kind": "pal", "printingOf": None, "art": "P-001.png"}],
+        },
+        source="inline",
+    )
+
+    class _DummyOutput:
+        shape = [None, 8]
+
+    class _DummyInput:
+        name = "input"
+
+    class _DummySession:
+        def get_inputs(self):
+            return [_DummyInput()]
+
+        def get_outputs(self):
+            return [_DummyOutput()]
+
+        def run(self, _outputs, feed):
+            batch = next(iter(feed.values()))
+            vecs = np.ones((batch.shape[0], 8), dtype=np.float32)
+            return [vecs]
+
+    res = build_bank(cat, art_dir, _DummySession(), model="dummy", views=1)
+    assert res.bank["views"] == 1
+    assert res.bank["entryCount"] == 1
+

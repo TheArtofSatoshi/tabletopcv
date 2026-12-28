@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The ``tabletopcv palworld`` subcommand: export bilingual catalogs and build Palworld packs.
+
+::
+
+    tabletopcv palworld export-catalog --source DIR --out catalog.json
+                                       [--region all|en|jp] [--no-prototypes]
+                                       [--art-base-url URL] [--overwrite] [--json]
+    tabletopcv palworld build-pack --source DIR --weights DIR --out DIR
+                                   [--art DIR] [--region all|en|jp] [--no-prototypes]
+                                   [--detector-tier quad-s|quad-nano] [--views N]
+                                   [--tau FLOAT] [--delta FLOAT]
+                                   [--hosted-base-url HTTPS_URL] [--overwrite] [--json]
+    tabletopcv palworld benchmark --release R.json --scenes DIR
+                                  [--spatial S.json] [--max-wrong RATE] [--out FILE] [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+SUMMARY = "Export Palworld Official Card Game catalogs and build verified Game Packs."
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Declare ``palworld export-catalog`` and ``palworld build-pack`` subparsers."""
+    sub = parser.add_subparsers(dest="palworld_action", metavar="ACTION")
+
+    exp = sub.add_parser(
+        "export-catalog",
+        help="Export PalworldCenter seed data to a validated TabletopCV catalog.json.",
+        description="Export PalworldCenter seed data (sets/cards/printings) to a validated TabletopCV catalog.json.",
+    )
+    exp.add_argument(
+        "--source",
+        required=True,
+        type=Path,
+        metavar="DIR",
+        help="PalworldCenter repo root or src/db/seeds directory",
+    )
+    exp.add_argument("--out", required=True, type=Path, metavar="FILE", help="output catalog.json path")
+    exp.add_argument("--region", choices=("all", "en", "jp"), default="all", help="card region filter (default: all)")
+    exp.add_argument("--no-prototypes", action="store_true", help="exclude PROMO-NFS prototype cards")
+    exp.add_argument(
+        "--art-base-url",
+        default="https://palworldcenter.com",
+        metavar="URL",
+        help="public base URL for extra.artUrl and extra.palworldCenterUrl (empty string to omit)",
+    )
+    exp.add_argument("--overwrite", action="store_true", help="replace an existing catalog file")
+    exp.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
+
+    bld = sub.add_parser(
+        "build-pack",
+        help="Build a full Palworld release (bank.bin + spatial.bin) and verified Pack v1 bundle.",
+        description="Export catalog, build DINOv2 bank + spatial index, pin release.json, and verify Game Pack v1.",
+    )
+    bld.add_argument("--source", required=True, type=Path, metavar="DIR", help="PalworldCenter repo root")
+    bld.add_argument("--weights", required=True, type=Path, metavar="DIR", help="universal v0.20.0 ONNX weights folder")
+    bld.add_argument("--out", required=True, type=Path, metavar="DIR", help="output workspace directory outside git")
+    bld.add_argument("--art", type=Path, metavar="DIR", help="override card images folder (default: SOURCE/public/images/cards)")
+    bld.add_argument("--region", choices=("all", "en", "jp"), default="all", help="card region filter (default: all)")
+    bld.add_argument("--no-prototypes", action="store_true", help="exclude PROMO-NFS prototype cards")
+    bld.add_argument(
+        "--detector-tier",
+        choices=("quad-s", "quad-nano"),
+        default="quad-s",
+        help="quad detector tier to pin in release.json (default: quad-s)",
+    )
+    bld.add_argument("--views", type=int, default=1, help="views per card for DINOv2 bank (default: 1 clean view)")
+    bld.add_argument("--tau", type=float, default=0.60, help="calibrated Palworld accept similarity threshold tau (default: 0.60)")
+    bld.add_argument("--delta", type=float, default=0.06, help="calibrated Palworld accept margin threshold delta (default: 0.06)")
+    bld.add_argument(
+        "--reuse-bank",
+        action="store_true",
+        help="reuse existing OUT/bank.json and matching spatial.bin when repinning thresholds/packs",
+    )
+    bld.add_argument(
+        "--hosted-base-url",
+        metavar="HTTPS_URL",
+        help="optional HTTPS base URL to also emit a hosted pack under OUT/palworld-pack-hosted/",
+    )
+    bld.add_argument("--overwrite", action="store_true", help="replace existing generated files")
+    bld.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
+
+    bench = sub.add_parser(
+        "benchmark",
+        help="Evaluate a Palworld release on labeled scenes with per-kind/language breakdown and calibration.",
+        description="Run per-kind (Pal/Structure/Gear/Event/Soul) & EN/JP accuracy evaluation and tau/delta calibration.",
+    )
+    bench.add_argument("--release", required=True, type=Path, metavar="R.json", help="Palworld release.json")
+    bench.add_argument("--scenes", required=True, type=Path, metavar="DIR", help="generated scenes directory")
+    bench.add_argument("--spatial", type=Path, metavar="S.json", help="optional spatial.json or spatial.bin")
+    bench.add_argument("--max-wrong", type=float, default=0.01, help="max wrong-of-shown target rate (default: 0.01)")
+    bench.add_argument("--out", type=Path, metavar="FILE", help="optional path to write JSON benchmark report")
+    bench.add_argument("--json", action="store_true", help="print machine-readable JSON report to stdout")
+
+
+def run(args: argparse.Namespace) -> int:
+    """Execute ``palworld export-catalog`` or ``palworld build-pack``."""
+    action = getattr(args, "palworld_action", None)
+    if action is None:
+        print("usage: tabletopcv palworld {export-catalog,build-pack,benchmark} ...", file=sys.stderr)
+        return 2
+
+    if action == "export-catalog":
+        from cardvision.palworld.catalog_export import export_palworld_catalog
+
+        try:
+            summary = export_palworld_catalog(
+                args.source,
+                args.out,
+                region=args.region,
+                include_prototypes=not args.no_prototypes,
+                art_base_url=args.art_base_url or None,
+                overwrite=args.overwrite,
+            )
+        except Exception as exc:
+            print(f"tabletopcv palworld export-catalog: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "outPath": str(summary.out_path),
+                        "totalCards": summary.total_cards,
+                        "enCards": summary.en_cards,
+                        "jpCards": summary.jp_cards,
+                        "canonicalIdentities": summary.canonical_identities,
+                        "linkedPrintings": summary.linked_printings,
+                        "landscapeCards": summary.landscape_cards,
+                        "soulCards": summary.soul_cards,
+                        "jpLinkedToEn": summary.jp_linked_to_en,
+                        "jpOnlyIdentities": summary.jp_only_identities,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"wrote {summary.out_path}: {summary.total_cards} cards "
+                f"({summary.en_cards} EN, {summary.jp_cards} JP; "
+                f"{summary.canonical_identities} identities, {summary.linked_printings} linked printings, "
+                f"{summary.landscape_cards} landscape structures, {summary.jp_linked_to_en} JP->EN links)"
+            )
+        return 0
+
+    if action == "build-pack":
+        from cardvision.palworld.build import build_palworld_pack
+
+        try:
+            result = build_palworld_pack(
+                args.source,
+                args.weights,
+                args.out,
+                art_dir=args.art,
+                region=args.region,
+                include_prototypes=not args.no_prototypes,
+                detector_tier=args.detector_tier,
+                views=args.views,
+                tau=args.tau,
+                delta=args.delta,
+                hosted_base_url=args.hosted_base_url,
+                reuse_bank=args.reuse_bank,
+                overwrite=args.overwrite,
+            )
+        except Exception as exc:
+            print(f"tabletopcv palworld build-pack: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "workDir": str(result.work_dir),
+                        "releaseDir": str(result.release_dir),
+                        "packDir": str(result.pack.out_dir),
+                        "packId": result.pack.manifest["packId"],
+                        "cardCount": result.catalog_summary.total_cards,
+                        "identities": result.catalog_summary.canonical_identities,
+                        "hostedPackDir": str(result.hosted_pack.out_dir) if result.hosted_pack else None,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"OK: built Palworld pack {result.pack.manifest['packId']} at {result.pack.out_dir} "
+                f"({result.catalog_summary.total_cards} cards, {result.catalog_summary.canonical_identities} identities)"
+            )
+            if result.hosted_pack:
+                print(f"OK: built hosted pack at {result.hosted_pack.out_dir}")
+        return 0
+
+    if action == "benchmark":
+        from cardvision.palworld.benchmark import evaluate_palworld_scenes
+
+        try:
+            report = evaluate_palworld_scenes(
+                args.release,
+                args.scenes,
+                spatial_json=args.spatial,
+                max_wrong_rate=args.max_wrong,
+            )
+        except Exception as exc:
+            print(f"tabletopcv palworld benchmark: {exc}", file=sys.stderr)
+            return 1
+
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            ov = report["overall"]
+            print(
+                f"Palworld benchmark ({ov['events']} events): "
+                f"named right {ov['right']}/{ov['events']} = {ov['namedRightPct']:.2f}%, "
+                f"wrong of shown {ov['wrong']}/{ov['shown']} = {ov['wrongOfShownPct']:.2f}%"
+            )
+            print("  By card kind:")
+            for kind, st in report["byKind"].items():
+                print(
+                    f"    {kind:10s}: right {st['right']:3d}/{st['events']:3d} ({st['namedRightPct']:5.1f}%), "
+                    f"wrong {st['wrong']:2d}/{st['shown']:3d} ({st['wrongOfShownPct']:4.1f}%)"
+                )
+            print("  By language:")
+            for lang, st in report["byLanguage"].items():
+                print(
+                    f"    {lang:10s}: right {st['right']:3d}/{st['events']:3d} ({st['namedRightPct']:5.1f}%), "
+                    f"wrong {st['wrong']:2d}/{st['shown']:3d} ({st['wrongOfShownPct']:4.1f}%)"
+                )
+            rec = report.get("recommendedUnderMaxWrong")
+            if rec:
+                print(
+                    f"  Recommended (<= {100.0 * report['maxWrongRate']:.1f}% wrong): "
+                    f"tau={rec['tau']}, delta={rec['delta']} -> "
+                    f"{rec['namedRightPct']:.2f}% named right, {rec['wrongOfShownPct']:.2f}% wrong of shown"
+                )
+        return 0
+
+    return 2
+
+
+COMMANDS = {"palworld": (SUMMARY, add_arguments, run)}

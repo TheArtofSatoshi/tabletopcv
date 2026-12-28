@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Runtime message types & shape guards for internal extension IPC and externally_connectable
-// handoff from https://tabletop.cv/*.
+// handoff from https://tabletop.cv/* and https://palworldcenter.com/*.
 
+import { type CardDetails, parseCardDetails } from "./card-details.js";
 import type { WatchSite } from "./stream-match.js";
 
 export const VIEW_TAG = "tabletopcv-view";
 
-/** Messages sent from content script -> view.html tooltip iframe (namesOnly). */
+/** Messages sent from content script -> view.html tooltip iframe. */
 export type ToViewMessage =
-  | { readonly tag: typeof VIEW_TAG; readonly kind: "card"; readonly cardId: string; readonly name: string; readonly held?: true; readonly seq: number }
+  | {
+      readonly tag: typeof VIEW_TAG;
+      readonly kind: "card";
+      readonly cardId: string;
+      readonly name: string;
+      readonly held?: true;
+      readonly showArt?: boolean;
+      readonly details?: CardDetails;
+      readonly seq: number;
+    }
   | { readonly tag: typeof VIEW_TAG; readonly kind: "hide" };
 
 /** Messages sent from view.html tooltip iframe -> content script. */
@@ -29,12 +39,15 @@ export function parseToView(data: unknown): ToViewMessage | null {
     Number.isInteger(m.seq) &&
     m.seq > 0
   ) {
+    const parsedDetails = m.details !== undefined ? parseCardDetails(m.details) : null;
     return {
       tag: VIEW_TAG,
       kind: "card",
       cardId: m.cardId,
       name: m.name,
       ...(m.held === true ? { held: true as const } : {}),
+      ...(typeof m.showArt === "boolean" ? { showArt: m.showArt } : {}),
+      ...(parsedDetails !== null ? { details: parsedDetails } : {}),
       seq: m.seq,
     };
   }
@@ -71,6 +84,9 @@ export interface TabWatchStatus {
   readonly state: "active" | "ambiguous" | "idle";
   readonly reason: string;
   readonly matchingPackKeys: readonly string[];
+  readonly suggestedPackKey: string | null;
+  readonly suggestedPackName: string | null;
+  readonly videoTitle: string | null;
   readonly twitchCategory: string | null;
   readonly channelKey: string | null;
   readonly channelLabel: string | null;
@@ -85,9 +101,10 @@ export type InternalMessage =
   | { readonly type: "packs-changed"; readonly removedPackKey?: string }
   | { readonly type: "get-tab-status" }
   | { readonly type: "set-tab-pack"; readonly packKey: string | null }
-  | { readonly type: "list-matchable-packs" };
+  | { readonly type: "list-matchable-packs" }
+  | { readonly type: "get-pack-details"; readonly packKey: string };
 
-/** External messages allowed strictly from https://tabletop.cv/* via externally_connectable. */
+/** External messages allowed strictly from pinned origins via externally_connectable. */
 export type ExternalSiteMessage =
   | { readonly type: "ping" }
   | { readonly type: "install-pack"; readonly url: string };

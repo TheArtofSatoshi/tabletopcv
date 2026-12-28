@@ -34,11 +34,12 @@ describe("security hygiene: H5 XSS, H9 namesOnly CSP, popup focus wall", () => {
     }
   });
 
-  it("H9: view.html and view.ts emit zero <img> elements (namesOnly, Twitch CSP safe)", () => {
+  it("H9: view.html has zero static <img> tags and view.ts gates optional art strictly through sanitizeTrustedHttpsUrl", () => {
     const viewHtml = readFileSync(join(extRoot, "static", "view.html"), "utf-8");
     const viewTs = readFileSync(join(extRoot, "src", "view.ts"), "utf-8");
     expect(/<img\b/i.test(viewHtml)).toBe(false);
-    expect(/createElement\s*\(\s*["']img["']/i.test(viewTs)).toBe(false);
+    expect(viewTs).toContain("sanitizeTrustedHttpsUrl");
+    expect(viewTs).toContain('referrerPolicy = "no-referrer"');
   });
 
   it("popup.html contains NO file input (directory picker lives strictly in full-tab manager.html)", () => {

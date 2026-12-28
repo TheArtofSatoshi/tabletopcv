@@ -3,14 +3,22 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>TabletopCV Card Name</title>
+  <title>TabletopCV Card Inspector</title>
   <link rel="stylesheet" href="view.css" />
   <script type="module" src="view.js"></script>
 </head>
 <body>
-  <div id="card" class="tooltip-card" hidden>
-    <div id="name" class="tooltip-name"></div>
-    <div id="badge" class="tooltip-badge"></div>
+  <div id="card" class="tooltip-card tooltip-compact accent-default" hidden>
+    <div id="art-wrap" class="tooltip-art" hidden></div>
+    <div class="tooltip-body">
+      <div id="header-meta" class="tooltip-meta" hidden></div>
+      <div id="name" class="tooltip-name"></div>
+      <div id="name-jp" class="tooltip-name-jp" hidden></div>
+      <div id="stats" class="tooltip-stats" hidden></div>
+      <div id="tags" class="tooltip-tags" hidden></div>
+      <div id="rules" class="tooltip-rules" hidden></div>
+      <div id="badge" class="tooltip-badge"></div>
+    </div>
   </div>
 </body>
 </html>
