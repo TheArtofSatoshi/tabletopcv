@@ -82,6 +82,24 @@ PALWORLD_FACETS: list[dict[str, Any]] = [
 # Known prototype cards whose source seed mislabels a landscape Structure as gear.
 _LANDSCAPE_STRUCTURE_OVERRIDES = frozenset({"PROMO-NFS-012"})
 
+# Demo-deck prototype cards ("NOT FOR TOURNAMENT USAGE") whose artwork matches a released
+# tournament card. Linking them to the released canonical printing prevents them from competing
+# against tournament printings during margin gating (e.g. PROMO-NFS-008 vs EBP01-026).
+# PROMO-NFS-009, 011, and 012 have distinct prototype art and remain independent identities.
+_PROTOTYPE_CANONICAL_TARGETS: dict[str, str] = {
+    "PROMO-NFS-001": "ETD01-023",
+    "PROMO-NFS-002": "ETD02-023",
+    "PROMO-NFS-003": "ETD01-004",
+    "PROMO-NFS-004": "ETD01-001",
+    "PROMO-NFS-005": "EBP01-028",
+    "PROMO-NFS-006": "EBP01-025",
+    "PROMO-NFS-007": "ETD02-024",
+    "PROMO-NFS-008": "EBP01-026",
+    "PROMO-NFS-013": "EBP01-020",
+    "PROMO-NFS-014": "EBP01-016",
+    "PROMO-NFS-015": "ETD01-010",
+}
+
 # Variant suffix pattern matching official Palworld parallel/foil collector suffixes.
 _PARALLEL_BASE_RE = re.compile(r"^([A-Z0-9]+-\d+)(?:TSP|TSR|SSP|SSS|OSR|SR|SP|PR|S)$")
 
@@ -303,8 +321,11 @@ def build_palworld_catalog_document(
             en_root_by_cn[cn] = soul_canonical
             continue
         if set_code == "PROMO-NFS":
-            # Prototype demo cards have distinct layouts/no final stats; keep separate from final cards.
-            en_root_by_cn[cn] = cn
+            target_cn = _PROTOTYPE_CANONICAL_TARGETS.get(cn)
+            if target_cn and target_cn in en_root_by_cn:
+                en_root_by_cn[cn] = en_root_by_cn[target_cn]
+            else:
+                en_root_by_cn[cn] = cn
             continue
         base_cn = _strip_parallel_suffix(cn)
         if base_cn and base_cn in en_root_by_cn and en_by_cn[base_cn]["name"] == row["name"]:
@@ -337,10 +358,12 @@ def build_palworld_catalog_document(
     jp_sorted = sorted(
         jp_rows,
         key=lambda c: (
+            1 if str(sets_by_id[int(c["setId"])]["code"]) == "PR2026-JP" else 0,
             _set_priority(str(sets_by_id[int(c["setId"])]["code"]), bool(printing_by_card_id[int(c["id"])].get("isParallel"))),
             str(c["cardNumber"]),
         ),
     )
+    jp_en_root_by_name_sig: dict[tuple[str, tuple[Any, ...]], str] = {}
 
     for row in jp_sorted:
         cn = str(row["cardNumber"])
@@ -371,8 +394,14 @@ def build_palworld_catalog_document(
                         matched_en_root = en_root_by_cn[str(en_card["cardNumber"])]
                         break
 
+            # (c) Match JP promos via an already-linked JP base printing when the EN seed omits nameJp.
+            if matched_en_root is None:
+                jp_key = (_norm_ws(str(row["name"])), _stats_signature(row))
+                matched_en_root = jp_en_root_by_name_sig.get(jp_key)
+
         if matched_en_root is not None:
             jp_root_by_cn[cn] = matched_en_root
+            jp_en_root_by_name_sig.setdefault((_norm_ws(str(row["name"])), _stats_signature(row)), matched_en_root)
             jp_linked_to_en += 1
             continue
 
@@ -418,17 +447,19 @@ def build_palworld_catalog_document(
         if printing_of is not None:
             linked_count += 1
 
-        # Display name: if a JP card links to an EN canonical card, use the EN canonical name
-        # so English viewers immediately know what JP card is on screen, while keeping JP in extra.
+        # Display name & rules: when a JP printing or linked demo prototype maps to a canonical
+        # EN card, surface the canonical EN name and rules text while keeping printing details in extra.
         root_row = all_by_cn[root_cn]
-        display_name = str(root_row["name"]) if (lang == "jp" and root_cn in en_by_cn) else str(row["name"])
+        use_root_text = (lang == "jp" and root_cn in en_by_cn) or (
+            set_code == "PROMO-NFS" and printing_of is not None
+        )
+        display_name = str(root_row["name"]) if use_root_text else str(row["name"])
 
         elements = _parse_elements(row.get("element"))
         work_suitability = [str(w) for w in (row.get("workSuitability") or []) if str(w).strip()]
         keywords = [str(k) for k in (row.get("keywords") or []) if str(k).strip()]
         raw_rules = str(row.get("rulesText") or "")
-        # When a JP printing links to an EN canonical card, prefer the EN rules text for readability.
-        en_rules_raw = str(root_row.get("rulesText") or "") if (lang == "jp" and root_cn in en_by_cn) else raw_rules
+        en_rules_raw = str(root_row.get("rulesText") or "") if use_root_text else raw_rules
         formatted_rules = format_rules_text(en_rules_raw)
         is_quick = bool("Quick@" in en_rules_raw or "Interrupt" in keywords)
 

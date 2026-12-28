@@ -372,6 +372,146 @@ def test_export_palworld_catalog_cli_and_overwrite(tmp_path: Path):
     assert "palworld" in cli.SUBCOMMANDS
 
 
+def test_prototype_and_jp_promo_transitive_linking():
+    sets, cards, printings = _sample_seeds()
+    # Add EBP01-026 (Relaxaurus) + PROMO-NFS-008 + PROMO-NFS-010 (Soul)
+    # plus EBP02-062 (without nameJp) + BP02-062 (JP base) so PR-024 links transitively to EBP02-062.
+    sets.extend(
+        [
+            {"id": 7, "code": "EBP02", "name": "Eternal Ascent", "region": "en", "type": "booster"},
+            {"id": 8, "code": "BP02", "name": "Eternal Ascent (JP)", "region": "jp", "type": "booster"},
+        ]
+    )
+    extra_cards = [
+        {
+            "id": 40,
+            "setId": 2,
+            "cardNumber": "EBP01-026",
+            "name": "Relaxaurus – Hungry Gunner",
+            "nameJp": "腹ペコ砲手 – ペコドン",
+            "slug": "ebp01-026-relaxaurus",
+            "cardType": "pal",
+            "color": "Blue",
+            "cost": 7,
+            "power": 1200,
+            "durability": None,
+            "strike": 2,
+            "element": "Water",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "AUTO@OnDeploy@Deal 500 Damage@.",
+        },
+        {
+            "id": 41,
+            "setId": 6,
+            "cardNumber": "PROMO-NFS-008",
+            "name": "Relaxaurus",
+            "nameJp": None,
+            "slug": "promo-nfs-008",
+            "cardType": "pal",
+            "color": None,
+            "cost": None,
+            "power": None,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "",
+        },
+        {
+            "id": 42,
+            "setId": 6,
+            "cardNumber": "PROMO-NFS-010",
+            "name": "Soul Card",
+            "nameJp": None,
+            "slug": "promo-nfs-010",
+            "cardType": "soul",
+            "color": None,
+            "cost": None,
+            "power": None,
+            "durability": None,
+            "strike": None,
+            "element": None,
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": [],
+            "rulesText": "",
+        },
+        {
+            "id": 43,
+            "setId": 7,
+            "cardNumber": "EBP02-062",
+            "name": "Dazemu – Stride of Oblivion",
+            "nameJp": None,
+            "slug": "ebp02-062-dazemu",
+            "cardType": "pal",
+            "color": "Green",
+            "cost": 6,
+            "power": 900,
+            "durability": None,
+            "strike": 2,
+            "element": "Grass",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Planting"],
+            "rulesText": "CONT@Swift",
+        },
+        {
+            "id": 44,
+            "setId": 8,
+            "cardNumber": "BP02-062",
+            "name": "忘却の足取り – トリステップ",
+            "nameJp": "忘却の足取り – トリステップ",
+            "slug": "bp02-062",
+            "cardType": "pal",
+            "color": "Green",
+            "cost": 6,
+            "power": 900,
+            "durability": None,
+            "strike": 2,
+            "element": "Grass",
+            "lucky": False,
+            "keywords": [],
+            "workSuitability": ["Planting"],
+            "rulesText": "",
+        },
+    ]
+    cards.extend(extra_cards)
+    printings.extend(
+        {
+            "id": c["id"],
+            "cardId": c["id"],
+            "rarity": "C",
+            "imageUrl": f"/images/cards/{c['cardNumber']}.png",
+            "language": "jp" if c["setId"] == 8 else "en",
+            "isParallel": False,
+        }
+        for c in extra_cards
+    )
+
+    doc, counts = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-linking.json")
+
+    # Prototypes link to their released canonical base and inherit clean display name + rules.
+    assert cat.same_identity("EBP01-026", "PROMO-NFS-008")
+    assert cat.card("PROMO-NFS-008").printing_of == "EBP01-026"
+    assert cat.card("PROMO-NFS-008").name == "Relaxaurus – Hungry Gunner"
+    assert "[On Deploy]" in cat.card("PROMO-NFS-008").extra["rulesText"]
+    assert cat.same_identity("ESOUL-001", "PROMO-NFS-010")
+    assert cat.card("PROMO-NFS-010").name == "Soul"
+
+    # PR-024 + PR-024S link transitively through BP02-062 -> EBP02-062 even when EBP02-062 lacks nameJp.
+    assert counts["jp_only_identities"] == 0
+    assert cat.same_identity("EBP02-062", "BP02-062")
+    assert cat.same_identity("EBP02-062", "PR-024")
+    assert cat.same_identity("EBP02-062", "PR-024S")
+    assert cat.card("PR-024").printing_of == "EBP02-062"
+    assert cat.card("PR-024").name == "Dazemu – Stride of Oblivion"
+
+
 def test_palworld_stream_matchers_respect_pack_v1_limits():
     total = len(PALWORLD_TWITCH_CATEGORIES) + len(PALWORLD_YOUTUBE_PATTERNS)
     assert total <= 10

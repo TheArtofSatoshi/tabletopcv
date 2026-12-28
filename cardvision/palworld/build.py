@@ -96,10 +96,19 @@ def build_palworld_pack(
     # 2. Check catalog and card images before embedding.
     _run_cli(["check-catalog", str(catalog_path), "--art", str(resolved_art)])
 
-    # 3. Build DINOv2-Small reference bank (or incrementally reuse unchanged artV rows).
+    # 3. Build DINOv2-Small reference bank (or reuse existing vectors and refresh identity groups).
     bank_json_path = work / "bank.json"
     bank_groups_path = bank_json_path.with_suffix(".identity-groups.json")
-    if not (reuse_bank and bank_json_path.is_file() and bank_groups_path.is_file()):
+    if reuse_bank and bank_json_path.is_file():
+        from cardvision.bank.build import identity_groups_document
+        from cardvision.bank.documents import canonical_bytes, read_json, sha256_hex, write_document
+        from cardvision.core.catalog import load_catalog
+
+        bank_bytes = bank_json_path.read_bytes()
+        bank_doc = read_json(bank_json_path)
+        refreshed_groups = identity_groups_document(bank_doc, sha256_hex(bank_bytes), load_catalog(catalog_path))
+        write_document(bank_groups_path, canonical_bytes(refreshed_groups), overwrite=True)
+    else:
         bank_argv = [
             "build-bank",
             "--catalog",
