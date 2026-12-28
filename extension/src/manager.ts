@@ -12,7 +12,14 @@
 
 import { PACK_LIMITS, type PackBankEntry, type PackIssue, type PackManifestV1, selectPackBank, validatePackManifest } from "@tabletopcv/pack";
 
-import { MODE_A_PARSE_CEILINGS, PALWORLD_HOSTED_PACK_URL, SUPPORTED_MODEL_PROFILE } from "./constants.js";
+import { sanitizeTrustedHttpsUrl } from "./card-details.js";
+import {
+  isPalworldPack,
+  MODE_A_PARSE_CEILINGS,
+  PALWORLD_BOARDCAST_URL,
+  PALWORLD_HOSTED_PACK_URL,
+  SUPPORTED_MODEL_PROFILE,
+} from "./constants.js";
 import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry } from "./db.js";
 import {
   buildConsentSummary,
@@ -597,6 +604,19 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
       void startRemoteInspect(pack.canonicalUrl!, pack);
     });
     actions.appendChild(updateBtn);
+  }
+
+  if (isPalworldPack(pack)) {
+    const boardcastHref = sanitizeTrustedHttpsUrl(PALWORLD_BOARDCAST_URL);
+    if (boardcastHref) {
+      const boardcastLink = document.createElement("a");
+      boardcastLink.className = "btn btn-quiet-link";
+      boardcastLink.href = boardcastHref;
+      boardcastLink.target = "_blank";
+      boardcastLink.rel = "noopener noreferrer";
+      boardcastLink.textContent = "Boardcast Replays ↗";
+      actions.appendChild(boardcastLink);
+    }
   }
 
   const removeBtn = makeEl("button", { className: "btn btn-danger", text: "Remove" });

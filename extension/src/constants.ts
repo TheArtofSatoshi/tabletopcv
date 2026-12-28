@@ -20,6 +20,9 @@ export const ALLOWED_EXTERNAL_ORIGINS: ReadonlySet<string> = new Set([
 /** Official hosted Palworld TCG (EN+JP) Game Pack manifest URL (fetched via HTTPS CORS `*`). */
 export const PALWORLD_HOSTED_PACK_URL = "https://palworldcenter.com/packs/palworld/tabletopcv-pack.json";
 
+/** PalworldCenter Boardcast match replay viewer shortcut URL. */
+export const PALWORLD_BOARDCAST_URL = "https://palworldcenter.com/play/boardcast";
+
 /** Pack ID prefix identifying an installed Palworld TCG pack. */
 export const PALWORLD_PACK_ID_PREFIX = "palworld-";
 

@@ -15,7 +15,12 @@
                                   [--spatial S.json] [--max-wrong RATE] [--out FILE] [--json]
     tabletopcv palworld boardcast --jsonl RESULTS.jsonl --catalog catalog.json --out boardcast.json
                                   [--youtube-id ID] [--title TITLE] [--p1 NAME] [--p2 NAME]
-                                  [--split vertical|horizontal] [--min-turn-gap SECONDS] [--json]
+                                  [--split auto|vertical|horizontal] [--min-turn-gap SECONDS] [--json]
+    tabletopcv palworld ingest SOURCE --release R.json --out boardcast.json
+                               [--spatial S.json] [--every 8] [--split auto|vertical|horizontal]
+                               [--exclude-rect X,Y,W,H] [--title TITLE] [--event TEXT]
+                               [--p1 NAME] [--p2 NAME] [--id SLUG] [--youtube-id ID]
+                               [--workdir DIR] [--json]
 """
 
 from __future__ import annotations
@@ -116,17 +121,55 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     bc.add_argument("--video-url", metavar="URL", help="optional local/HTTPS video URL")
     bc.add_argument("--p1", default="Player 1", help="Player 1 display label")
     bc.add_argument("--p2", default="Player 2", help="Player 2 display label")
-    bc.add_argument("--split", choices=("vertical", "horizontal"), default="vertical", help="table split orientation")
+    bc.add_argument(
+        "--split",
+        choices=("auto", "vertical", "horizontal"),
+        default="vertical",
+        help="table split orientation: auto, vertical (top/bottom), or horizontal (left/right)",
+    )
     bc.add_argument("--min-turn-gap", type=float, default=12.0, help="minimum seconds between auto-detected turns")
     bc.add_argument("--every", type=float, default=None, help="sampling cadence in seconds (recorded in metadata)")
     bc.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
+
+    ing = sub.add_parser(
+        "ingest",
+        help="End-to-end ingest of a YouTube URL or local video into a PalworldBoardcastV1 replay JSON.",
+        description="Download (YouTube via yt-dlp) or read local video, extract frames via ffmpeg, run bidirectional BoardGraph inference, and emit boardcast.json.",
+    )
+    ing.add_argument("source", metavar="SOURCE", help="YouTube URL, local video file, or frames directory")
+    ing.add_argument("--release", required=True, type=Path, metavar="R.json", help="Palworld release.json")
+    ing.add_argument("--out", required=True, type=Path, metavar="FILE", help="output boardcast.json path")
+    ing.add_argument("--spatial", type=Path, metavar="S.json", help="optional spatial.json (auto-detected beside release.json if omitted)")
+    ing.add_argument("--every", type=float, default=8.0, metavar="SECONDS", help="frame sampling cadence in seconds (default: 8)")
+    ing.add_argument(
+        "--split",
+        choices=("auto", "vertical", "horizontal"),
+        default="auto",
+        help="table split orientation (default: auto)",
+    )
+    ing.add_argument(
+        "--exclude-rect",
+        action="append",
+        default=None,
+        metavar="X,Y,W,H",
+        help="normalized [0..1] overlay/facecam rectangle to ignore before recognition (repeatable)",
+    )
+    ing.add_argument("--title", default="Palworld TCG Match Replay", help="display title for the match")
+    ing.add_argument("--event", dest="event_name", metavar="TEXT", help="optional tournament/event label")
+    ing.add_argument("--p1", default="Player 1", help="Player 1 display label")
+    ing.add_argument("--p2", default="Player 2", help="Player 2 display label")
+    ing.add_argument("--id", dest="boardcast_id", metavar="SLUG", help="replay slug identifier")
+    ing.add_argument("--youtube-id", metavar="ID", help="override auto-extracted YouTube video ID")
+    ing.add_argument("--workdir", type=Path, metavar="DIR", help="optional persistent working directory for video, frames, and JSONL")
+    ing.add_argument("--min-turn-gap", type=float, default=12.0, help="minimum seconds between auto-detected turns")
+    ing.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
 
 
 def run(args: argparse.Namespace) -> int:
     """Execute ``palworld export-catalog`` or ``palworld build-pack``."""
     action = getattr(args, "palworld_action", None)
     if action is None:
-        print("usage: tabletopcv palworld {export-catalog,build-pack,benchmark,boardcast} ...", file=sys.stderr)
+        print("usage: tabletopcv palworld {export-catalog,build-pack,benchmark,boardcast,ingest} ...", file=sys.stderr)
         return 2
 
     if action == "export-catalog":
@@ -298,6 +341,7 @@ def run(args: argparse.Namespace) -> int:
                     {
                         "ok": True,
                         "outPath": str(summary.out_path),
+                        "split": summary.split,
                         "frames": summary.frames,
                         "turns": summary.turns,
                         "events": summary.events,
@@ -309,7 +353,57 @@ def run(args: argparse.Namespace) -> int:
         else:
             print(
                 f"wrote {summary.out_path}: {summary.turns} turns, {summary.events} events, "
-                f"{summary.distinct_cards} distinct cards across {summary.frames} frames"
+                f"{summary.distinct_cards} distinct cards across {summary.frames} frames (split={summary.split})"
+            )
+        return 0
+
+    if action == "ingest":
+        from cardvision.palworld.ingest import ingest_palworld_match
+
+        try:
+            summary = ingest_palworld_match(
+                args.source,
+                args.release,
+                args.out,
+                spatial_path=args.spatial,
+                every=args.every,
+                split=args.split,
+                exclude_rects=args.exclude_rect,
+                boardcast_id=args.boardcast_id,
+                title=args.title,
+                event_name=args.event_name,
+                youtube_id=args.youtube_id,
+                p1_label=args.p1,
+                p2_label=args.p2,
+                workdir=args.workdir,
+                min_turn_gap_sec=args.min_turn_gap,
+            )
+        except Exception as exc:
+            print(f"tabletopcv palworld ingest: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "outPath": str(summary.out_path),
+                        "workdir": str(summary.workdir) if summary.workdir else None,
+                        "youtubeId": summary.youtube_id,
+                        "split": summary.split,
+                        "spatialPath": str(summary.spatial_path) if summary.spatial_path else None,
+                        "frames": summary.frames,
+                        "turns": summary.turns,
+                        "events": summary.events,
+                        "distinctCards": summary.distinct_cards,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"wrote {summary.out_path}: {summary.turns} turns, {summary.events} events, "
+                f"{summary.distinct_cards} distinct cards across {summary.frames} frames (split={summary.split})"
             )
         return 0
 

@@ -199,6 +199,21 @@ code {
   background: #211d30;
 }
 
+.btn-quiet-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 24px;
+  text-decoration: none;
+  background: rgba(196, 181, 253, 0.08);
+  color: #c4b5fd;
+  border-color: rgba(196, 181, 253, 0.28);
+}
+
+.btn-quiet-link:hover {
+  background: rgba(196, 181, 253, 0.18);
+  color: #f7f4fa;
+}
+
 .btn-danger {
   background: rgba(190, 24, 93, 0.16);
   color: #ff6b9d;

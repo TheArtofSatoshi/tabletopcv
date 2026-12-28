@@ -28,6 +28,8 @@ const textEncoder = new TextEncoder();
 const textDecoderFatal = new TextDecoder("utf-8", { fatal: true });
 
 const DEFAULT_MIN_TURN_GAP_SEC = 8;
+const DEFAULT_LEAVE_GRACE_FRAMES = 2;
+const AUTO_DEBOUNCE_MIN_SNAPSHOTS = 6;
 const FLICKER_LOOKAHEAD_SEC = 2.0;
 const KO_ACTION_WINDOW_SEC = 10.0;
 const DEFAULT_LIFE = 10;
@@ -122,6 +124,7 @@ export interface BoardcastEvent {
   readonly turnNumber?: number;
   readonly effectText?: string;
   readonly note?: BoardcastEventNote;
+  readonly casterNote?: string;
   readonly targets?: readonly BoardcastActionTarget[];
   readonly subEffects?: readonly string[];
 }
@@ -134,6 +137,7 @@ export interface BoardcastStep {
   readonly eventIndex: number;
   readonly actingCardId?: string | null;
   readonly actingSide?: PalworldPlayerSide;
+  readonly casterNote?: string;
   readonly targets?: readonly BoardcastActionTarget[];
   readonly subEffects?: readonly string[];
   readonly p1: BoardcastSideBoard;
@@ -207,6 +211,8 @@ export interface SegmentBoardcastTurnsOptions {
   readonly sourceTagPrefix?: string;
   readonly minTurnGapSec?: number;
   readonly initialActivePlayer?: PalworldPlayerSide;
+  readonly debounceOcclusions?: boolean;
+  readonly leaveGraceFrames?: number;
   readonly baseUrl?: string;
 }
 
@@ -220,6 +226,8 @@ export interface BuildBoardcastOptions {
   readonly catalogMeta?: ReadonlyMap<string, PalworldCatalogCardMeta>;
   readonly minTurnGapSec?: number;
   readonly initialActivePlayer?: PalworldPlayerSide;
+  readonly debounceOcclusions?: boolean;
+  readonly leaveGraceFrames?: number;
   readonly baseUrl?: string;
 }
 
@@ -693,7 +701,7 @@ function findCardMetaInSnapshot(
 }
 
 function isQuickEvent(
-  ev: PalworldMatchEvent,
+  ev: Pick<BoardcastEvent, "kind" | "cardId">,
   snap: PalworldMatchSnapshot,
   catalogMeta?: ReadonlyMap<string, PalworldCatalogCardMeta>,
 ): boolean {
@@ -714,6 +722,190 @@ function boardRichness(snap: PalworldMatchSnapshot): number {
   );
 }
 
+interface BridgedSideCards {
+  readonly pals: BoardcastPalCard[];
+  readonly structures: BoardcastStructureCard[];
+  readonly gears: BoardcastGearCard[];
+}
+
+function mergeBridgedSideBoard(
+  base: BoardcastSideBoard,
+  bridged?: BridgedSideCards,
+): BoardcastSideBoard {
+  if (!bridged) return base;
+  const pals = [...base.pals];
+  const structures = [...base.structures];
+  const gears = [...base.gears];
+
+  const palCounts = new Map<string, number>();
+  for (const p of pals) palCounts.set(p.cardId, (palCounts.get(p.cardId) ?? 0) + 1);
+  for (const bp of bridged.pals) {
+    if (pals.length >= MAX_PALS) break;
+    if ((palCounts.get(bp.cardId) ?? 0) === 0) {
+      pals.push(bp);
+      palCounts.set(bp.cardId, 1);
+    }
+  }
+
+  const structCounts = new Map<string, number>();
+  for (const s of structures) structCounts.set(s.cardId, (structCounts.get(s.cardId) ?? 0) + 1);
+  for (const bs of bridged.structures) {
+    if ((structCounts.get(bs.cardId) ?? 0) === 0) {
+      structures.push(bs);
+      structCounts.set(bs.cardId, 1);
+    }
+  }
+
+  const gearCounts = new Map<string, number>();
+  for (const g of gears) gearCounts.set(g.cardId, (gearCounts.get(g.cardId) ?? 0) + 1);
+  for (const bg of bridged.gears) {
+    if ((gearCounts.get(bg.cardId) ?? 0) === 0) {
+      gears.push(bg);
+      gearCounts.set(bg.cardId, 1);
+    }
+  }
+
+  if (
+    pals.length === base.pals.length &&
+    structures.length === base.structures.length &&
+    gears.length === base.gears.length
+  ) {
+    return base;
+  }
+
+  const totalPower = pals.reduce((acc, p) => acc + (p.power ?? 0), 0);
+  const standingStrike = pals.reduce((acc, p) => acc + (p.orientation === "stand" ? (p.strike ?? 0) : 0), 0);
+  return {
+    ...base,
+    pals,
+    structures,
+    gears,
+    totalPower,
+    standingStrike,
+  };
+}
+
+function isPermanentDeployKind(kind: PalworldMatchEventKind): boolean {
+  return kind === "pal_deployed" || kind === "structure_built" || kind === "gear_played";
+}
+
+function debounceOcclusionBlips(
+  snapshots: readonly PalworldMatchSnapshot[],
+  frameDeltas: BoardcastEvent[][],
+  leaveGraceFrames: number,
+  p1Label: string,
+  p2Label: string,
+): Map<number, Record<PalworldPlayerSide, BridgedSideCards>> {
+  const bridgedByFrame = new Map<number, Record<PalworldPlayerSide, BridgedSideCards>>();
+  const n = frameDeltas.length;
+  if (leaveGraceFrames <= 0 || n < 3) return bridgedByFrame;
+
+  const ensureBridge = (frameIdx: number, side: PalworldPlayerSide): BridgedSideCards => {
+    let rec = bridgedByFrame.get(frameIdx);
+    if (!rec) {
+      rec = {
+        p1: { pals: [], structures: [], gears: [] },
+        p2: { pals: [], structures: [], gears: [] },
+      };
+      bridgedByFrame.set(frameIdx, rec);
+    }
+    return rec[side];
+  };
+
+  const dropped = new Set<string>();
+  const keyOf = (fi: number, ei: number): string => `${fi}:${ei}`;
+
+  // Pass 1: suppress (card_left_board @ i, permanent deploy @ j) pairs within `leaveGraceFrames`
+  // and bridge the occluded card across intermediate frames `i .. j - 1`.
+  for (let i = 0; i < n; i += 1) {
+    const eventsI = frameDeltas[i]!;
+    for (let ei = 0; ei < eventsI.length; ei += 1) {
+      if (dropped.has(keyOf(i, ei))) continue;
+      const ev = eventsI[ei]!;
+      if (ev.kind !== "card_left_board" || !ev.cardId) continue;
+
+      let matchedFrame = -1;
+      let matchedIdx = -1;
+      const maxJ = Math.min(n - 1, i + leaveGraceFrames);
+      for (let j = i + 1; j <= maxJ; j += 1) {
+        const eventsJ = frameDeltas[j]!;
+        for (let ej = 0; ej < eventsJ.length; ej += 1) {
+          if (dropped.has(keyOf(j, ej))) continue;
+          const ev2 = eventsJ[ej]!;
+          if (
+            isPermanentDeployKind(ev2.kind) &&
+            ev2.side === ev.side &&
+            ev2.cardId === ev.cardId
+          ) {
+            matchedFrame = j;
+            matchedIdx = ej;
+            break;
+          }
+        }
+        if (matchedFrame >= 0) break;
+      }
+
+      if (matchedFrame >= 0) {
+        dropped.add(keyOf(i, ei));
+        dropped.add(keyOf(matchedFrame, matchedIdx));
+
+        if (i > 0) {
+          const prevSnap = snapshots[i - 1]!;
+          const prevBoard = convertSideBoard(
+            prevSnap[ev.side],
+            ev.side === "p1" ? p1Label : p2Label,
+          );
+          const pal = prevBoard.pals.find((p) => p.cardId === ev.cardId);
+          const st = !pal ? prevBoard.structures.find((s) => s.cardId === ev.cardId) : undefined;
+          const gear = !pal && !st ? prevBoard.gears.find((g) => g.cardId === ev.cardId) : undefined;
+          for (let fill = i; fill < matchedFrame; fill += 1) {
+            const bucket = ensureBridge(fill, ev.side);
+            if (pal) bucket.pals.push(pal);
+            else if (st) bucket.structures.push(st);
+            else if (gear) bucket.gears.push(gear);
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: drop 1-frame transient permanent deployments (deploy @ i immediately followed by
+  // card_left_board @ i + 1) on interior frames `1 <= i < n - 1`.
+  for (let i = 1; i < n - 1; i += 1) {
+    const eventsI = frameDeltas[i]!;
+    const eventsNext = frameDeltas[i + 1]!;
+    for (let ei = 0; ei < eventsI.length; ei += 1) {
+      if (dropped.has(keyOf(i, ei))) continue;
+      const ev = eventsI[ei]!;
+      if (!isPermanentDeployKind(ev.kind) || !ev.cardId) continue;
+
+      for (let en = 0; en < eventsNext.length; en += 1) {
+        if (dropped.has(keyOf(i + 1, en))) continue;
+        const evNext = eventsNext[en]!;
+        if (
+          evNext.kind === "card_left_board" &&
+          evNext.side === ev.side &&
+          evNext.cardId === ev.cardId &&
+          (!ev.trackId || !evNext.trackId || ev.trackId === evNext.trackId)
+        ) {
+          dropped.add(keyOf(i, ei));
+          dropped.add(keyOf(i + 1, en));
+          break;
+        }
+      }
+    }
+  }
+
+  if (dropped.size > 0) {
+    for (let i = 0; i < n; i += 1) {
+      const eventsI = frameDeltas[i]!;
+      frameDeltas[i] = eventsI.filter((_ev, ei) => !dropped.has(keyOf(i, ei)));
+    }
+  }
+
+  return bridgedByFrame;
+}
+
 /**
  * Automatically segment a sequence of `PalworldMatchSnapshot`s into `BoardcastTurn[]`
  * with flicker debouncing, effect text annotations, combat/KO notes, and per-turn `PWCF.` fork codes.
@@ -725,6 +917,11 @@ export function segmentBoardcastTurns(
   if (snapshots.length === 0) return [];
 
   const minTurnGapSec = Math.max(0, options.minTurnGapSec ?? DEFAULT_MIN_TURN_GAP_SEC);
+  const shouldDebounceOcclusions =
+    options.debounceOcclusions ?? snapshots.length >= AUTO_DEBOUNCE_MIN_SNAPSHOTS;
+  const leaveGraceFrames = shouldDebounceOcclusions
+    ? Math.max(0, Math.trunc(options.leaveGraceFrames ?? DEFAULT_LEAVE_GRACE_FRAMES))
+    : 0;
   const lastSnap = snapshots[snapshots.length - 1]!;
   const p1Label = options.p1Label?.trim() || lastSnap.p1.label || "Player 1";
   const p2Label = options.p2Label?.trim() || lastSnap.p2.label || "Player 2";
@@ -818,6 +1015,20 @@ export function segmentBoardcastTurns(
     frameDeltas.push(finalAnnotated);
   }
 
+  const bridgedByFrame = debounceOcclusionBlips(
+    snapshots,
+    frameDeltas,
+    leaveGraceFrames,
+    p1Label,
+    p2Label,
+  );
+
+  const boardForFrame = (frameIdx: number, side: PalworldPlayerSide): BoardcastSideBoard => {
+    const snap = snapshots[frameIdx]!;
+    const label = side === "p1" ? p1Label : p2Label;
+    return mergeBridgedSideBoard(convertSideBoard(snap[side], label), bridgedByFrame.get(frameIdx)?.[side]);
+  };
+
   // Pick initial active player.
   const firstSnap = snapshots[firstIdx]!;
   let activePlayer: PalworldPlayerSide =
@@ -840,6 +1051,7 @@ export function segmentBoardcastTurns(
 
   const flushTurn = (startI: number, endI: number, turnNum: number, active: PalworldPlayerSide): void => {
     const segSnaps = snapshots.slice(startI, endI + 1);
+    let bestSnapIdx = startI;
     let bestSnap = segSnaps[0]!;
     let bestScore = boardRichness(bestSnap);
     for (let k = 1; k < segSnaps.length; k += 1) {
@@ -848,6 +1060,7 @@ export function segmentBoardcastTurns(
       if (score >= bestScore) {
         bestScore = score;
         bestSnap = candidate;
+        bestSnapIdx = startI + k;
       }
     }
 
@@ -935,7 +1148,6 @@ export function segmentBoardcastTurns(
         continue;
       }
       const frameIdx = eventFrameIndices[evIdx]!;
-      const snap = snapshots[frameIdx]!;
       const stepKey = `${frameIdx}:${ev.kind}:${ev.cardId ?? ""}`;
       if (seenStepKeys.has(stepKey)) continue;
       seenStepKeys.add(stepKey);
@@ -947,15 +1159,16 @@ export function segmentBoardcastTurns(
         eventIndex: evIdx,
         actingCardId: ev.cardId,
         actingSide: ev.side,
+        ...(ev.casterNote !== undefined ? { casterNote: ev.casterNote } : {}),
         ...(ev.targets ? { targets: ev.targets } : {}),
         ...(ev.subEffects ? { subEffects: ev.subEffects } : {}),
-        p1: convertSideBoard(snap.p1, p1Label),
-        p2: convertSideBoard(snap.p2, p2Label),
+        p1: boardForFrame(frameIdx, "p1"),
+        p2: boardForFrame(frameIdx, "p2"),
       });
     }
 
-    const p1Board = convertSideBoard(bestSnap.p1, p1Label);
-    const p2Board = convertSideBoard(bestSnap.p2, p2Label);
+    const p1Board = boardForFrame(bestSnapIdx, "p1");
+    const p2Board = boardForFrame(bestSnapIdx, "p2");
 
     // Collect 1..3 featured non-Soul card IDs for visual card-thumbnail turn scrubber.
     const featuredCardIds: string[] = [];
@@ -1011,6 +1224,7 @@ export function segmentBoardcastTurns(
     const curr = snapshots[i]!;
     const next = i + 1 < snapshots.length ? snapshots[i + 1]! : null;
     const rawDelta = extractDeltaEvents(prev.recentEvents, curr.recentEvents);
+    const debouncedDelta = frameDeltas[i] ?? [];
     const dt = curr.tSec - lastTurnStartSec;
     const other: PalworldPlayerSide = activePlayer === "p1" ? "p2" : "p1";
 
@@ -1020,7 +1234,7 @@ export function segmentBoardcastTurns(
     const otherStandRefresh = hadRested[other] && stoodOther.count >= 1;
     const activeStandRefresh = hadRested[activePlayer] && stoodActive.count >= 1;
     const otherSoulGrew = curr[other].souls.total > maxSoulTotal[other];
-    const otherBoardDeploy = rawDelta.some(
+    const otherBoardDeploy = debouncedDelta.some(
       (ev) =>
         ev.side === other &&
         (ev.kind === "pal_deployed" ||
@@ -1112,6 +1326,8 @@ export function buildBoardcastFromSnapshots(
     sourceTagPrefix,
     ...(options.minTurnGapSec !== undefined ? { minTurnGapSec: options.minTurnGapSec } : {}),
     ...(options.initialActivePlayer !== undefined ? { initialActivePlayer: options.initialActivePlayer } : {}),
+    ...(options.debounceOcclusions !== undefined ? { debounceOcclusions: options.debounceOcclusions } : {}),
+    ...(options.leaveGraceFrames !== undefined ? { leaveGraceFrames: options.leaveGraceFrames } : {}),
     ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
   });
 

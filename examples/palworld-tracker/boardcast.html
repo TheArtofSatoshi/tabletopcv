@@ -30,14 +30,14 @@
         </span>
         <span class="topbar-sep" aria-hidden="true">/</span>
         <h1 id="match-title" class="match-title" tabindex="-1">Palworld TCG Replay</h1>
-        <span id="match-event" class="meta-chip" hidden></span>
-      </div>
-
-      <div class="toolbar">
         <div id="library-wrap" class="library-select-wrap" hidden>
           <label for="library-select" class="visually-hidden">Switch replay match</label>
           <select id="library-select" class="library-select" aria-label="Switch replay match"></select>
         </div>
+        <span id="match-event" class="meta-chip" hidden></span>
+      </div>
+
+      <div class="toolbar">
         <span id="status-badge" class="status-text status-idle">Ready</span>
         <div class="file-btn-wrap">
           <input id="boardcast-file" type="file" accept="application/json,.json" class="visually-hidden" />
@@ -50,6 +50,21 @@
             <span>Load JSON</span>
           </label>
         </div>
+        <button id="edit-mode-btn" type="button" class="btn" aria-pressed="false" aria-controls="editor-bar" disabled>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 20h9"></path>
+            <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"></path>
+          </svg>
+          <span>Edit replay</span>
+        </button>
+        <button id="export-json-btn" type="button" class="btn btn-primary" hidden>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Export JSON</span>
+        </button>
         <button id="flip-btn" type="button" class="btn" aria-pressed="false">
           <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
             <polyline points="17 1 21 5 17 9"></polyline>
@@ -68,6 +83,71 @@
         </a>
       </div>
     </header>
+
+    <form id="editor-bar" class="editor-bar" aria-labelledby="editor-bar-label" hidden>
+      <span id="editor-bar-label" class="visually-hidden">Replay metadata editor</span>
+      <div class="editor-fields">
+        <div class="editor-field editor-field-wide">
+          <label for="edit-title" class="editor-label">Match title</label>
+          <input
+            id="edit-title"
+            name="matchTitle"
+            type="text"
+            class="editor-input"
+            autocomplete="off"
+            enterkeyhint="done"
+            placeholder="Palworld TCG Replay"
+          />
+        </div>
+        <div class="editor-field">
+          <label for="edit-event" class="editor-label">Event</label>
+          <input
+            id="edit-event"
+            name="matchEvent"
+            type="text"
+            class="editor-input"
+            autocomplete="off"
+            enterkeyhint="done"
+            placeholder="Optional event label"
+          />
+        </div>
+        <div class="editor-field editor-field-player">
+          <label for="edit-p1" class="editor-label">
+            <span class="editor-player-dot side-p1" aria-hidden="true"></span>
+            <span>Player 1</span>
+          </label>
+          <input
+            id="edit-p1"
+            name="player1"
+            type="text"
+            class="editor-input"
+            autocomplete="off"
+            enterkeyhint="done"
+            placeholder="Player 1"
+          />
+        </div>
+        <div class="editor-field editor-field-player">
+          <label for="edit-p2" class="editor-label">
+            <span class="editor-player-dot side-p2" aria-hidden="true"></span>
+            <span>Player 2</span>
+          </label>
+          <input
+            id="edit-p2"
+            name="player2"
+            type="text"
+            class="editor-input"
+            autocomplete="off"
+            enterkeyhint="done"
+            placeholder="Player 2"
+          />
+        </div>
+      </div>
+      <div class="editor-bar-actions">
+        <span id="editor-dirty-status" class="editor-status" role="status">No edits yet</span>
+        <button id="editor-reset-btn" type="button" class="btn btn-sm btn-ghost" disabled>Reset</button>
+        <button id="editor-export-btn" type="button" class="btn btn-sm btn-primary">Export JSON</button>
+      </div>
+    </form>
 
     <nav class="turn-scrubber" aria-label="Turn scrubber">
       <div class="scrubber-head">

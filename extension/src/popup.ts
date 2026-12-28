@@ -5,7 +5,13 @@
 // inputs (folder picking lives exclusively in the persistent full-tab Pack Manager `manager.html`).
 
 import { type RecentHoveredCard, sanitizeTrustedHttpsUrl } from "./card-details.js";
-import { BUILTIN_TOY_PACK_KEY, hasEnabledPalworldPack, PALWORLD_HOSTED_PACK_URL, STORAGE_KEYS } from "./constants.js";
+import {
+  BUILTIN_TOY_PACK_KEY,
+  hasEnabledPalworldPack,
+  PALWORLD_BOARDCAST_URL,
+  PALWORLD_HOSTED_PACK_URL,
+  STORAGE_KEYS,
+} from "./constants.js";
 import type { TabWatchStatus } from "./messages.js";
 import type { ChannelPackPrefs, MatchablePack } from "./stream-match.js";
 
@@ -32,6 +38,7 @@ const recentList = byId<HTMLElement>("recent-list");
 const clearRecentBtn = byId<HTMLButtonElement>("clear-recent-btn");
 const toyBtn = byId<HTMLButtonElement>("toy-btn");
 const managerBtn = byId<HTMLButtonElement>("manager-btn");
+const boardcastShortcut = byId<HTMLElement>("boardcast-shortcut");
 
 let currentTabId: number | null = null;
 let currentStatus: TabWatchStatus | null = null;
@@ -67,6 +74,28 @@ async function saveChannelPref(channelKey: string, packKey: string | null): Prom
     prefs[channelKey] = packKey;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.channelPrefs]: prefs });
+}
+
+function renderBoardcastShortcut(): void {
+  clearEl(boardcastShortcut);
+  const safeHref = sanitizeTrustedHttpsUrl(PALWORLD_BOARDCAST_URL);
+  if (!safeHref) {
+    boardcastShortcut.hidden = true;
+    return;
+  }
+  const label = document.createElement("span");
+  label.className = "shortcut-label";
+  label.textContent = "PalworldCenter";
+  boardcastShortcut.appendChild(label);
+
+  const link = document.createElement("a");
+  link.className = "shortcut-link";
+  link.href = safeHref;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "Boardcast Replays ↗";
+  boardcastShortcut.appendChild(link);
+  boardcastShortcut.hidden = false;
 }
 
 function renderRecentCards(cards: readonly RecentHoveredCard[]): void {
@@ -150,6 +179,7 @@ async function loadState(): Promise<void> {
 
   const hasPalworldPack = hasEnabledPalworldPack(packs);
   installPalworldBtn.hidden = hasPalworldPack;
+  renderBoardcastShortcut();
 
   const tab = tabs[0];
   currentTabId = tab?.id ?? null;

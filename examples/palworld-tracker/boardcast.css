@@ -174,7 +174,7 @@ body {
   align-items: center;
   gap: 8px;
   min-inline-size: 0;
-  flex: 1 1 320px;
+  flex: 1 1 240px;
 }
 
 .brand-mark {
@@ -218,7 +218,7 @@ body {
 
 .library-select {
   block-size: 32px;
-  max-inline-size: 340px;
+  max-inline-size: 280px;
   padding: 0 10px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border-strong);
@@ -446,11 +446,172 @@ body {
 }
 
 .tab-btn.is-active,
-.mini-btn.is-active {
+.mini-btn.is-active,
+.btn.is-active {
   background: var(--surface-3);
   border-color: var(--border-strong);
   color: var(--text);
   box-shadow: var(--top-highlight);
+}
+
+.btn.is-active .ui-icon {
+  color: var(--amber);
+}
+
+.btn-danger-quiet {
+  background: transparent;
+  border-color: rgba(229, 72, 77, 0.34);
+  color: var(--p2);
+  box-shadow: none;
+}
+
+.btn-danger-quiet:hover:not(:disabled):not(.is-disabled) {
+  background: var(--negative-soft);
+  border-color: rgba(229, 72, 77, 0.6);
+  color: var(--text);
+}
+
+/* Match Metadata Inline Editor Bar */
+.editor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+
+.editor-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  flex: 1 1 640px;
+  min-inline-size: 0;
+}
+
+.editor-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 160px;
+  min-inline-size: 136px;
+}
+
+.editor-field-wide {
+  flex: 1.6 1 220px;
+}
+
+.editor-field-player {
+  flex: 1 1 144px;
+}
+
+.editor-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.editor-player-dot {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.editor-player-dot.side-p1 {
+  background: var(--p1);
+}
+
+.editor-player-dot.side-p2 {
+  background: var(--p2);
+}
+
+.editor-input,
+.slot-select,
+.callout-input,
+.callout-textarea {
+  inline-size: 100%;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 400;
+  transition:
+    border-color var(--t-fast) var(--ease),
+    background-color var(--t-fast) var(--ease);
+}
+
+.editor-input,
+.slot-select,
+.callout-input {
+  min-block-size: 32px;
+  padding: 4px 10px;
+}
+
+.callout-textarea {
+  min-block-size: 56px;
+  padding: 6px 10px;
+  resize: vertical;
+}
+
+.editor-input::placeholder,
+.callout-input::placeholder,
+.callout-textarea::placeholder {
+  color: var(--muted);
+}
+
+.editor-input:hover,
+.slot-select:hover,
+.callout-input:hover,
+.callout-textarea:hover {
+  border-color: rgba(245, 242, 235, 0.24);
+}
+
+.editor-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.editor-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  padding-inline: 4px;
+}
+
+.editor-status::before {
+  content: "";
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: 0 0 auto;
+}
+
+.editor-status.is-dirty {
+  color: var(--amber);
+}
+
+.editor-status.is-dirty::before {
+  background: var(--amber);
 }
 
 .mini-link {
@@ -863,6 +1024,51 @@ body {
   color: var(--amber);
 }
 
+.callout-caster-note {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-tag);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-inline-start: 2px solid var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.callout-caster-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--muted);
+}
+
+.callout-caster-text {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-secondary);
+  white-space: pre-line;
+}
+
+.callout-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.callout-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.callout-field-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
 /* Fork Turn Bar (single crisp primary + quiet secondary + copy) */
 .fork-bar {
   display: flex;
@@ -1233,6 +1439,22 @@ body {
   border: 1px solid rgba(226, 184, 87, 0.4);
 }
 
+.damage-chip {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-start: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: var(--radius-art);
+  background: rgba(12, 13, 15, 0.9);
+  color: var(--p2);
+  border: 1px solid rgba(229, 72, 77, 0.52);
+  font-variant-numeric: tabular-nums;
+}
+
 .card-meta-bar {
   inline-size: 100%;
   display: flex;
@@ -1277,6 +1499,10 @@ body {
 
 .stat-assign {
   color: var(--accent-ink);
+}
+
+.stat-dmg {
+  color: var(--p2);
 }
 
 /* Compact horizontal Structures & Gears strip (preserves true landscape aspect ratio!) */
@@ -1619,6 +1845,139 @@ body {
   text-underline-offset: 3px;
 }
 
+/* In-Inspector Card Slot Correction Editor */
+.slot-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+}
+
+.slot-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slot-editor-title {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.slot-editor-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.slot-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.slot-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slot-field-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.slot-select {
+  cursor: pointer;
+}
+
+.slot-orient-group {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.slot-dmg-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.slot-dmg-btn {
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  padding: 0;
+  border-radius: var(--radius-tag);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease);
+}
+
+.slot-dmg-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: rgba(245, 242, 235, 0.24);
+}
+
+.slot-dmg-btn:disabled {
+  opacity: 0.44;
+  cursor: not-allowed;
+}
+
+.slot-dmg-value {
+  min-inline-size: 44px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.slot-dmg-value.has-damage {
+  color: var(--p2);
+}
+
+.slot-editor-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--border);
+}
+
+.slot-edit-hint {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--muted);
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+}
+
 /* Inferred Decklists (aligned card names + right-aligned tabular counts) */
 .deck-meta-row {
   display: flex;
@@ -1777,22 +2136,45 @@ body {
   .turn-chip {
     min-block-size: 44px;
   }
+
+  .editor-input,
+  .slot-select,
+  .callout-input {
+    min-block-size: 40px;
+    font-size: 16px;
+  }
+
+  .callout-textarea {
+    font-size: 16px;
+  }
+
+  .slot-dmg-btn {
+    min-inline-size: 36px;
+    min-block-size: 36px;
+  }
 }
 
 @media (forced-colors: active) {
   .panel,
   .topbar,
+  .editor-bar,
   .turn-scrubber,
   .side-board,
   .board-card,
   .turn-chip,
   .btn,
-  .mini-btn {
+  .mini-btn,
+  .editor-input,
+  .slot-select,
+  .callout-input,
+  .callout-textarea,
+  .slot-editor {
     border: 1px solid CanvasText;
   }
 
   .turn-chip.is-active,
-  .board-card.is-selected {
+  .board-card.is-selected,
+  .btn.is-active {
     outline: 2px solid Highlight;
   }
 }

@@ -606,6 +606,169 @@ def test_boardcast_fork_codec_and_turn_segmentation(tmp_path: Path):
     assert bc["turns"][1].get("steps")
 
 
+def test_boardcast_multi_frame_occlusion_and_transient_blip_debouncing():
+    from cardvision.palworld.boardcast import build_boardcast_from_records
+
+    sets, cards, printings = _sample_seeds()
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-occlusion.json")
+
+    def _frame(t: float, tracks: list[dict]) -> dict:
+        return {"t": t, "analysisW": 1000, "analysisH": 1000, "boardGraph": {"tracks": tracks}}
+
+    rooby_t1 = {"trackId": "T1", "state": "VISIBLE", "box": [300, 600, 80, 110], "lockedCardId": "EBP01-011"}
+    rooby_t9 = {"trackId": "T9", "state": "VISIBLE", "box": [305, 602, 80, 110], "lockedCardId": "EBP01-011"}
+    struct_t2 = {"trackId": "T2", "state": "VISIBLE", "box": [450, 610, 110, 80], "lockedCardId": "EBP01-015"}
+    transient_pal = {"trackId": "T77", "state": "VISIBLE", "box": [500, 350, 80, 110], "lockedCardId": "ETD03-002"}
+    p1_soul = {"trackId": "S1", "state": "VISIBLE", "box": [250, 860, 80, 110], "lockedCardId": "ESOUL-001"}
+
+    # 8-frame sequence:
+    # - Frame 0..1: Rooby (T1) + Mounted Machine Gun (T2) visible on P1 Base.
+    # - Frame 2: Hand occludes Rooby (T1) for 1 frame; transient false detection (T77) flickers in on P2 for 1 frame.
+    # - Frame 3: Rooby (T1) returns; transient T77 gone; Structure (T2) occluded for 2 frames (frames 3 & 4).
+    # - Frame 4: Structure (T2) still occluded; Rooby (T1) occluded for 2 frames (frames 4 & 5).
+    # - Frame 5: Structure (T2) returns; Rooby still occluded.
+    # - Frame 6..7: Rooby returns with a NEW trackId (T9) after 2-frame gap; both stay visible.
+    records = [
+        _frame(0.0, [rooby_t1, struct_t2, p1_soul]),
+        _frame(6.0, [rooby_t1, struct_t2, p1_soul]),
+        _frame(12.0, [struct_t2, transient_pal, p1_soul]),
+        _frame(18.0, [rooby_t1, p1_soul]),
+        _frame(24.0, [p1_soul]),
+        _frame(30.0, [struct_t2, p1_soul]),
+        _frame(36.0, [rooby_t9, struct_t2, p1_soul]),
+        _frame(42.0, [rooby_t9, struct_t2, p1_soul]),
+    ]
+
+    bc = build_boardcast_from_records(records, cat, split="vertical", leave_grace_frames=2)
+    rooby_deploys = [e for e in bc["events"] if e["kind"] == "pal_deployed" and e["cardId"] == "EBP01-011"]
+    struct_deploys = [e for e in bc["events"] if e["kind"] == "structure_built" and e["cardId"] == "EBP01-015"]
+    left_events = [e for e in bc["events"] if e["kind"] == "card_left_board"]
+    transient_events = [e for e in bc["events"] if e.get("cardId") == "ETD03-002"]
+
+    assert len(rooby_deploys) == 1
+    assert len(struct_deploys) == 1
+    assert left_events == []
+    assert transient_events == []
+
+    # Opting out with leave_grace_frames=0 preserves raw un-debounced events.
+    bc_raw = build_boardcast_from_records(records, cat, split="vertical", leave_grace_frames=0)
+    assert len([e for e in bc_raw["events"] if e["kind"] == "card_left_board"]) >= 3
+    assert len([e for e in bc_raw["events"] if e["kind"] == "pal_deployed" and e["cardId"] == "EBP01-011"]) == 3
+
+    # A 3-frame gap (> leave_grace_frames=2) is NOT suppressed.
+    long_gap_records = [
+        _frame(0.0, [rooby_t1, p1_soul]),
+        _frame(6.0, [p1_soul]),
+        _frame(12.0, [p1_soul]),
+        _frame(18.0, [p1_soul]),
+        _frame(24.0, [rooby_t1, p1_soul]),
+        _frame(30.0, [rooby_t1, p1_soul]),
+    ]
+    bc_gap = build_boardcast_from_records(long_gap_records, cat, split="vertical", leave_grace_frames=2)
+    assert len([e for e in bc_gap["events"] if e["kind"] == "card_left_board" and e["cardId"] == "EBP01-011"]) == 1
+    assert len([e for e in bc_gap["events"] if e["kind"] == "pal_deployed" and e["cardId"] == "EBP01-011"]) == 2
+
+
+def test_detect_table_split_horizontal_and_vertical():
+    from cardvision.palworld.boardcast import build_boardcast_from_records, detect_table_split
+
+    def _scene(coords: list[tuple[float, float]]) -> list[dict]:
+        return [
+            {
+                "t": 0.0,
+                "analysisW": 1000,
+                "analysisH": 1000,
+                "boardGraph": {
+                    "tracks": [
+                        {
+                            "trackId": f"T{i}",
+                            "state": "VISIBLE",
+                            "cls": 0,
+                            "box": [x * 1000 - 40, y * 1000 - 50, 80, 100],
+                            "lockedCardId": "EBP01-011",
+                        }
+                        for i, (x, y) in enumerate(coords)
+                    ]
+                },
+            }
+        ]
+
+    # Side-by-side table (left player vs right player, even when slightly top-heavy).
+    horizontal_records = _scene(
+        [
+            (0.18, 0.28),
+            (0.28, 0.45),
+            (0.32, 0.65),
+            (0.22, 0.35),
+            (0.68, 0.30),
+            (0.75, 0.48),
+            (0.82, 0.62),
+            (0.72, 0.36),
+        ]
+    )
+    assert detect_table_split(horizontal_records) == "horizontal"
+
+    # Top-bottom table (P2 top vs P1 bottom, cards spread horizontally across x=0.5).
+    vertical_records = _scene(
+        [
+            (0.22, 0.66),
+            (0.38, 0.66),
+            (0.50, 0.66),
+            (0.65, 0.66),
+            (0.42, 0.86),
+            (0.35, 0.34),
+            (0.50, 0.34),
+            (0.64, 0.34),
+            (0.78, 0.34),
+            (0.52, 0.14),
+        ]
+    )
+    assert detect_table_split(vertical_records) == "vertical"
+    assert detect_table_split([]) == "vertical"
+
+    sets, cards, printings = _sample_seeds()
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-split-auto.json")
+    bc_h = build_boardcast_from_records(horizontal_records, cat, split="auto")
+    assert len(bc_h["turns"][0]["p1"]["pals"]) > 0
+    assert len(bc_h["turns"][0]["p2"]["pals"]) > 0
+
+
+def test_ingest_youtube_id_parser_and_cli_registration(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from cardvision.palworld.ingest import extract_youtube_id, stamp_infer_timestamps
+
+    assert extract_youtube_id("https://www.youtube.com/watch?v=CwfKePkDAHA") == "CwfKePkDAHA"
+    assert extract_youtube_id("https://www.youtube.com/watch?v=49VOLfzLulo&t=42s") == "49VOLfzLulo"
+    assert extract_youtube_id("https://youtu.be/CwfKePkDAHA?si=abc123") == "CwfKePkDAHA"
+    assert extract_youtube_id("https://m.youtube.com/shorts/49VOLfzLulo") == "49VOLfzLulo"
+    assert extract_youtube_id("https://www.youtube.com/live/CwfKePkDAHA") == "CwfKePkDAHA"
+    assert extract_youtube_id("https://www.youtube-nocookie.com/embed/49VOLfzLulo") == "49VOLfzLulo"
+    assert extract_youtube_id("/tmp/match.mp4") is None
+    assert extract_youtube_id("https://example.com/watch?v=CwfKePkDAHA") is None
+    assert extract_youtube_id("https://www.youtube.com/watch?v=too_short") is None
+
+    # Timestamp stamping helper writes idx * every cleanly.
+    raw = tmp_path / "infer-raw.jsonl"
+    stamped = tmp_path / "infer.jsonl"
+    raw.write_text('{"frame":0}\n{"frame":1}\n{"frame":2}\n', encoding="utf-8")
+    count = stamp_infer_timestamps(raw, stamped, every=8.0)
+    assert count == 3
+    recs = [json.loads(line) for line in stamped.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["t"] for r in recs] == [0.0, 8.0, 16.0]
+
+    # Verify CLI registration and --help output for `tabletopcv palworld ingest`.
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["palworld", "ingest", "--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--release" in help_text
+    assert "--every" in help_text
+    assert "--split" in help_text
+    assert "--exclude-rect" in help_text
+    assert "--workdir" in help_text
+
+
 def test_build_bank_supports_custom_views_count(tmp_path: Path):
     import numpy as np
     from PIL import Image

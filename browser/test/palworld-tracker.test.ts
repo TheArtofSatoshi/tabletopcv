@@ -849,4 +849,78 @@ describe("Palworld Boardcast PWCF fork codec, turn segmentation, and replay buil
       expect(fp2?.p[0].name).toBe("Zoe");
     }
   });
+
+  it("debounces 1-2 frame hand occlusions and 1-frame transient blips in segmentBoardcastTurns", () => {
+    const meta = extractPalworldCatalogMeta(BOARDCAST_CATALOG);
+    const tracker = new PalworldMatchTracker({ catalogMeta: meta, p1Label: "Ash", p2Label: "Zoe" });
+    const snapshots: PalworldMatchSnapshot[] = [];
+
+    const step = (tSec: number, tracks: readonly TrackSnapshot[]) => {
+      snapshots.push(tracker.updateFromTracks(tSec, tracks, 1000, 1000));
+    };
+
+    const p1Grizz = makeSnap("p1-g1", "ETD01-001", "Grizzbolt – Rumbling Tank", [200, 560, 72, 100]);
+    const p1Soul = makeSnap("p1-s1", "ESOUL-001", "Soul", [120, 820, 64, 90]);
+    const p2ChilletStand = makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 72, 100]);
+    const p2ChilletRest = makeSnap("p2-c1", "EBP01-009", "Chillet", [420, 320, 100, 72]);
+    const p2Transient = makeSnap("p2-blip", "ETD01-001", "Grizzbolt – Rumbling Tank", [540, 320, 72, 100]);
+
+    // Frame 0: P1 deploys Grizzbolt + Soul, P2 has Chillet standing.
+    step(0, [p1Grizz, p1Soul, p2ChilletStand]);
+    // Frame 1: Both steady.
+    step(4, [p1Grizz, p1Soul, p2ChilletStand]);
+    // Frame 2: P2 rests Chillet AND a hand passes over P1 Grizzbolt for 2 frames (frames 2 & 3),
+    // while a 1-frame transient detection flickers on P2 (p2-blip).
+    step(8, [p1Soul, p2ChilletRest, p2Transient]);
+    // Frame 3: P1 Grizzbolt still occluded; p2-blip gone.
+    step(12, [p1Soul, p2ChilletRest]);
+    // Frame 4: Hand moves away -> P1 Grizzbolt reappears (even with a new trackId).
+    step(16, [
+      makeSnap("p1-g1-reacquired", "ETD01-001", "Grizzbolt – Rumbling Tank", [202, 560, 72, 100]),
+      p1Soul,
+      p2ChilletRest,
+    ]);
+    // Frame 5: Steady board.
+    step(20, [
+      makeSnap("p1-g1-reacquired", "ETD01-001", "Grizzbolt – Rumbling Tank", [202, 560, 72, 100]),
+      p1Soul,
+      p2ChilletRest,
+    ]);
+
+    const turns = segmentBoardcastTurns(snapshots, {
+      catalogMeta: meta,
+      p1Label: "Ash",
+      p2Label: "Zoe",
+      minTurnGapSec: 25,
+    });
+
+    const allEvents = turns.flatMap((t) => t.events);
+    const grizzDeploys = allEvents.filter(
+      (e) => e.side === "p1" && e.kind === "pal_deployed" && e.cardId === "ETD01-001",
+    );
+    const leftEvents = allEvents.filter((e) => e.kind === "card_left_board");
+    const p2Blips = allEvents.filter((e) => e.side === "p2" && e.cardId === "ETD01-001");
+    const p2Rest = allEvents.find((e) => e.side === "p2" && e.kind === "card_rested" && e.cardId === "EBP01-009");
+
+    // Occlusion drop+redeploy is suppressed, 1-frame blip is suppressed, and NO false KO arrow is attached!
+    expect(grizzDeploys).toHaveLength(1);
+    expect(leftEvents).toHaveLength(0);
+    expect(p2Blips).toHaveLength(0);
+    expect(p2Rest?.targets ?? []).toHaveLength(0);
+
+    // Grizzbolt stays bridged on the intermediate frame-2 step board (when P2 rested Chillet).
+    const restStep = turns.flatMap((t) => t.steps ?? []).find((s) => s.tSec === 8 && s.actingCardId === "EBP01-009");
+    expect(restStep?.p1.pals.some((p) => p.cardId === "ETD01-001")).toBe(true);
+
+    // Explicit opt-out (`debounceOcclusions: false`) preserves raw un-debounced events.
+    const rawTurns = segmentBoardcastTurns(snapshots, {
+      catalogMeta: meta,
+      p1Label: "Ash",
+      p2Label: "Zoe",
+      minTurnGapSec: 25,
+      debounceOcclusions: false,
+    });
+    const rawLeft = rawTurns.flatMap((t) => t.events).filter((e) => e.kind === "card_left_board");
+    expect(rawLeft.length).toBeGreaterThanOrEqual(2);
+  });
 });

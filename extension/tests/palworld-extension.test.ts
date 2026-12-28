@@ -15,6 +15,7 @@ import {
   ALLOWED_EXTERNAL_ORIGINS,
   hasEnabledPalworldPack,
   isPalworldPack,
+  PALWORLD_BOARDCAST_URL,
   PALWORLD_HOSTED_PACK_URL,
   PALWORLD_PACK_ID_PREFIX,
 } from "../src/constants.js";
@@ -306,11 +307,15 @@ describe("One-click hosted Palworld TCG pack install flow", () => {
     expect(hasEnabledPalworldPack([disabledPalworld])).toBe(false);
     expect(hasEnabledPalworldPack([enabledPalworld])).toBe(true);
     expect(isPalworldPack({ packId: "palworld-en" })).toBe(true);
+    expect(isPalworldPack({ packId: "palworld-ocg-bilingual" })).toBe(true);
     expect(isPalworldPack({ packId: "other-game", displayName: "Palworld Fake" })).toBe(false);
     expect(hasEnabledPalworldPack([PALWORLD_PACK])).toBe(true);
   });
 
-  it("exposes install buttons in popup.html and manager.html without violating security hygiene", () => {
+  it("exposes install buttons and Boardcast Replays shortcut safely without violating security hygiene", () => {
+    expect(PALWORLD_BOARDCAST_URL).toBe("https://palworldcenter.com/play/boardcast");
+    expect(sanitizeTrustedHttpsUrl(PALWORLD_BOARDCAST_URL)).toBe("https://palworldcenter.com/play/boardcast");
+
     const popupHtml = readFileSync(join(extRoot, "static", "popup.html"), "utf-8");
     const managerHtml = readFileSync(join(extRoot, "static", "manager.html"), "utf-8");
     const popupTs = readFileSync(join(extRoot, "src", "popup.ts"), "utf-8");
@@ -319,6 +324,7 @@ describe("One-click hosted Palworld TCG pack install flow", () => {
     expect(popupHtml).toContain('id="install-palworld-btn"');
     expect(popupHtml).toContain("Install Palworld TCG Pack");
     expect(/<button[^>]*id="install-palworld-btn"[^>]*\bhidden\b/.test(popupHtml)).toBe(true);
+    expect(popupHtml).toContain('id="boardcast-shortcut"');
     expect(/type\s*=\s*["']file["']|webkitdirectory/i.test(popupHtml)).toBe(false);
     expect(/\son[a-z]+\s*=/i.test(popupHtml)).toBe(false);
 
@@ -330,7 +336,14 @@ describe("One-click hosted Palworld TCG pack install flow", () => {
     expect(forbidden.test(popupTs)).toBe(false);
     expect(forbidden.test(managerTs)).toBe(false);
     expect(popupTs).toContain("PALWORLD_HOSTED_PACK_URL");
+    expect(popupTs).toContain("PALWORLD_BOARDCAST_URL");
+    expect(popupTs).toContain("Boardcast Replays ↗");
+    expect(popupTs).toContain('link.rel = "noopener noreferrer"');
     expect(managerTs).toContain("PALWORLD_HOSTED_PACK_URL");
+    expect(managerTs).toContain("PALWORLD_BOARDCAST_URL");
+    expect(managerTs).toContain("Boardcast Replays ↗");
+    expect(managerTs).toContain("isPalworldPack(pack)");
+    expect(managerTs).toContain('boardcastLink.rel = "noopener noreferrer"');
     expect(managerTs).toContain("namesOnly (optional tooltip art from trusted pack homepage when enabled)");
     expect(managerTs).toContain("Manual picker by default (optional title auto-match toggle in popup)");
   });

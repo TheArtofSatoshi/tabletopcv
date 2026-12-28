@@ -18,10 +18,11 @@ from __future__ import annotations
 import base64
 import json
 import math
+import statistics
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cardvision.core.catalog import Catalog, load_catalog
 
@@ -144,6 +145,68 @@ def decode_boardcast_fork_code(code: str) -> dict[str, Any] | None:
 
 def _point_in_box(nx: float, ny: float, rect: tuple[float, float, float, float]) -> bool:
     return rect[0] <= nx <= rect[2] and rect[1] <= ny <= rect[3]
+
+
+def _axis_bimodal_score(values: list[float]) -> float:
+    """Score how cleanly normalized coordinates split across the 0.5 midline into two sides."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    low = sum(1 for v in values if v < 0.42) / n
+    high = sum(1 for v in values if v > 0.58) / n
+    ext = low + high
+    bal_half = 2.0 * min(sum(1 for v in values if v < 0.5) / n, sum(1 for v in values if v >= 0.5) / n)
+    bal_ext = 2.0 * min(low, high)
+    std = statistics.pstdev(values)
+    return 0.45 * (ext * bal_half) + 0.35 * bal_ext + 0.20 * min(1.0, std / 0.30)
+
+
+def detect_table_split(records: list[dict[str, Any]]) -> Literal["vertical", "horizontal"]:
+    """Classify an overhead tabletop match as side-by-side (``horizontal``) or top-bottom (``vertical``).
+
+    Inspects normalized ``(nx, ny)`` centers of all visible non-hand card tracks (falling back to
+    non-hand boxes when ``boardGraph`` is absent) and compares horizontal vs. vertical bimodal
+    separation and midline balance across ``x = 0.5`` vs. ``y = 0.5``.
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+
+    for rec in records:
+        fw = float(rec.get("analysisW") or rec.get("frameW") or 1280)
+        fh = float(rec.get("analysisH") or rec.get("frameH") or 720)
+        bg = rec.get("boardGraph") or {}
+        tracks = bg.get("tracks") or []
+        used_track = False
+        for tr in tracks:
+            if tr.get("state") not in ("VISIBLE", "OCCLUDED_BY", "MOVING"):
+                continue
+            if tr.get("cls") == 2:  # hand track
+                continue
+            box = tr.get("box")
+            if not box or len(box) < 4:
+                continue
+            nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
+            ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
+            if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
+                xs.append(nx)
+                ys.append(ny)
+                used_track = True
+        if not used_track and rec.get("boxes"):
+            for b in rec["boxes"]:
+                if b.get("class") == "hand":
+                    continue
+                box = b.get("box")
+                if not box or len(box) < 4:
+                    continue
+                nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
+                ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
+                if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
+                    xs.append(nx)
+                    ys.append(ny)
+
+    if len(xs) < 2:
+        return "vertical"
+    return "horizontal" if _axis_bimodal_score(xs) > _axis_bimodal_score(ys) else "vertical"
 
 
 def classify_table_zone(nx: float, ny: float, split: str = "vertical") -> tuple[str, str]:
@@ -317,6 +380,143 @@ def _side_to_fork_compact(
     return out
 
 
+_PERMANENT_BASE_KINDS = ("pal", "structure", "gear")
+
+
+def _is_permanent_base_entry(entry: dict[str, Any]) -> bool:
+    return entry["kind"] in _PERMANENT_BASE_KINDS and entry["zone"] == "base"
+
+
+def _stabilize_frame_entries(
+    raw_frames: list[list[dict[str, Any]]],
+    leave_grace_frames: int,
+) -> list[list[dict[str, Any]]]:
+    """Bridge short occlusion dropouts and drop 1-frame transient Base detection blips.
+
+    * Pass 1 (occlusion grace window): if a permanent Base card (Pal/Structure/Gear) vanishes at
+      frame ``i`` and the same track or ``(side, identity, zone)`` reappears at frame ``j`` with
+      ``j - i <= leave_grace_frames``, bridge the card across frames ``i .. j - 1`` and unify any
+      re-acquired ``trackId`` without colliding with another copy on the same frame.
+    * Pass 2 (1-frame transient blips): drop isolated 1-frame Base permanents (``1 <= i < n - 1``)
+      that appear for a single frame and immediately vanish on ``i + 1``.
+    """
+    n = len(raw_frames)
+    if n < 4 or leave_grace_frames <= 0:
+        return raw_frames
+
+    frames: list[list[dict[str, Any]]] = [[dict(e) for e in entries] for entries in raw_frames]
+
+    orig_perm_counts: list[Counter[tuple[str, str, str]]] = []
+    orig_tids: list[dict[str, dict[str, Any]]] = []
+    for entries in frames:
+        orig_perm_counts.append(
+            Counter((e["side"], e["identity"], e["zone"]) for e in entries if _is_permanent_base_entry(e))
+        )
+        orig_tids.append({e["trackId"]: e for e in entries if _is_permanent_base_entry(e)})
+
+    tid_alias: dict[str, str] = {}
+
+    def _resolve_tid(tid: str) -> str:
+        seen: set[str] = set()
+        while tid in tid_alias and tid_alias[tid] != tid and tid not in seen:
+            seen.add(tid)
+            tid = tid_alias[tid]
+        return tid
+
+    for i in range(1, n):
+        # Apply existing aliases only when they do not collide with another track in frame i.
+        present_raw = {e["trackId"] for e in frames[i]}
+        used_tids: set[str] = set()
+        for e in frames[i]:
+            resolved = _resolve_tid(e["trackId"])
+            if resolved != e["trackId"] and (resolved in used_tids or resolved in present_raw):
+                used_tids.add(e["trackId"])
+            else:
+                e["trackId"] = resolved
+                used_tids.add(resolved)
+
+        prev_perms = [e for e in frames[i - 1] if _is_permanent_base_entry(e)]
+        curr_perms = [e for e in frames[i] if _is_permanent_base_entry(e)]
+        curr_by_tid = {e["trackId"]: e for e in curr_perms}
+        matched_curr_tids: set[str] = set()
+        unmatched_prev: list[dict[str, Any]] = []
+
+        for pe in prev_perms:
+            if pe["trackId"] in curr_by_tid:
+                matched_curr_tids.add(pe["trackId"])
+            else:
+                unmatched_prev.append(pe)
+
+        unmatched_curr_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for ce in curr_perms:
+            if ce["trackId"] not in matched_curr_tids:
+                unmatched_curr_by_key.setdefault((ce["side"], ce["identity"], ce["zone"]), []).append(ce)
+
+        still_missing: list[dict[str, Any]] = []
+        for pe in unmatched_prev:
+            key = (pe["side"], pe["identity"], pe["zone"])
+            bucket = unmatched_curr_by_key.get(key)
+            if bucket and pe["trackId"] not in used_tids:
+                bucket.sort(key=lambda c: (float(c["nx"]) - float(pe["nx"])) ** 2 + (float(c["ny"]) - float(pe["ny"])) ** 2)
+                ce = bucket.pop(0)
+                old_new_tid = ce["trackId"]
+                if old_new_tid != pe["trackId"]:
+                    tid_alias[old_new_tid] = pe["trackId"]
+                    used_tids.discard(old_new_tid)
+                    ce["trackId"] = pe["trackId"]
+                    used_tids.add(pe["trackId"])
+                matched_curr_tids.add(pe["trackId"])
+            else:
+                still_missing.append(pe)
+
+        curr_key_counts = Counter(
+            (e["side"], e["identity"], e["zone"]) for e in frames[i] if _is_permanent_base_entry(e)
+        )
+        for pe in still_missing:
+            if pe.get("_bridged"):
+                continue
+            key = (pe["side"], pe["identity"], pe["zone"])
+            reappear_j: int | None = None
+            for j in range(i + 1, min(n, i + leave_grace_frames + 1)):
+                same_tid = orig_tids[j].get(pe["trackId"])
+                if same_tid is not None and (same_tid["side"], same_tid["zone"]) == (pe["side"], pe["zone"]):
+                    reappear_j = j
+                    break
+                if orig_perm_counts[j][key] > curr_key_counts[key]:
+                    reappear_j = j
+                    break
+            if reappear_j is not None:
+                curr_key_counts[key] += 1
+                for fill_k in range(i, reappear_j):
+                    if not any(e["trackId"] == pe["trackId"] for e in frames[fill_k]):
+                        frames[fill_k].append({**pe, "_bridged": True})
+
+    # Pass 2: drop 1-frame transient Base permanents (appear at fi, vanish at fi + 1).
+    tid_runs: dict[str, list[list[int]]] = {}
+    for i, entries in enumerate(frames):
+        for e in entries:
+            if _is_permanent_base_entry(e):
+                runs = tid_runs.setdefault(e["trackId"], [])
+                if runs and runs[-1][-1] == i - 1:
+                    runs[-1].append(i)
+                else:
+                    runs.append([i])
+
+    drop_single: set[tuple[int, str]] = set()
+    for tid, runs in tid_runs.items():
+        for run in runs:
+            if len(run) == 1:
+                fi = run[0]
+                if 1 <= fi < n - 1:
+                    drop_single.add((fi, tid))
+
+    if drop_single:
+        for fi, tid in drop_single:
+            frames[fi] = [e for e in frames[fi] if not (_is_permanent_base_entry(e) and e["trackId"] == tid)]
+
+    return frames
+
+
 def build_boardcast_from_records(
     records: list[dict[str, Any]],
     catalog: Catalog,
@@ -331,20 +531,20 @@ def build_boardcast_from_records(
     split: str = "vertical",
     min_turn_gap_sec: float = 12.0,
     sample_every_sec: float | None = None,
+    leave_grace_frames: int = 2,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> dict[str, Any]:
     """Convert ``tabletopcv infer --board-graph`` frame records into ``PalworldBoardcastV1``."""
-    prev_tracks: dict[str, dict[str, Any]] = {}
-    prev_souls: dict[str, tuple[int, int, int]] = {"p1": (0, 0, 0), "p2": (0, 0, 0)}
-    max_copies: dict[str, dict[str, int]] = {"p1": {}, "p2": {}}
-    grave_seen: dict[str, list[str]] = {"p1": [], "p2": []}
-    seen_card_ids: set[str] = set()
+    if split not in ("auto", "vertical", "horizontal"):
+        raise ValueError(f"split must be 'auto', 'vertical', or 'horizontal', got {split!r}")
+    resolved_split = detect_table_split(records) if split == "auto" else split
+    effective_grace = leave_grace_frames if (len(records) >= 4 and leave_grace_frames > 0) else 0
 
-    frame_states: list[dict[str, Any]] = []
-    all_events: list[dict[str, Any]] = []
-
+    frame_times: list[float] = []
+    raw_frames: list[list[dict[str, Any]]] = []
     for rec_idx, rec in enumerate(records):
         t_sec = float(rec.get("t", rec_idx * (sample_every_sec or 1.0)))
+        frame_times.append(t_sec)
         fw = float(rec.get("analysisW") or rec.get("frameW") or 1280)
         fh = float(rec.get("analysisH") or rec.get("frameH") or 720)
         bg = rec.get("boardGraph") or {}
@@ -365,12 +565,8 @@ def build_boardcast_from_records(
                 if b.get("class") == "face" and b.get("accepted")
             ]
 
-        live_ids: set[str] = set()
-        side_cards: dict[str, list[dict[str, Any]]] = {"p1": [], "p2": []}
-        frame_counts: dict[str, Counter[str]] = {"p1": Counter(), "p2": Counter()}
-        frame_events: list[dict[str, Any]] = []
-        stood_by_side: Counter[str] = Counter()
-
+        entries: list[dict[str, Any]] = []
+        seen_tids_in_frame: set[str] = set()
         for tr in tracks:
             state = tr.get("state")
             if state not in ("VISIBLE", "OCCLUDED_BY", "MOVING"):
@@ -378,32 +574,66 @@ def build_boardcast_from_records(
             cid = tr.get("lockedCardId") or (tr.get("rawTopId") if tr.get("rawAccepted") else None)
             if not cid:
                 continue
-            tid = str(tr.get("trackId") or tr.get("id") or f"T{len(live_ids)}")
-            live_ids.add(tid)
-            seen_card_ids.add(cid)
+            tid = str(tr.get("trackId") or tr.get("id") or f"T{len(seen_tids_in_frame)}")
+            if tid in seen_tids_in_frame:
+                continue
+            seen_tids_in_frame.add(tid)
             meta = _card_meta_dict(catalog, cid)
+            ident = catalog.identity_of(cid) if cid in catalog else cid
             box = tr.get("box") or [0, 0, 1, 1]
             quad = tr.get("quad")
             nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
             ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
-            side, zone = classify_table_zone(nx, ny, split=split)
+            side, zone = classify_table_zone(nx, ny, split=resolved_split)
             orient = classify_orientation(box, meta["kind"], quad)
+            entries.append(
+                {
+                    "trackId": tid,
+                    "cardId": cid,
+                    "identity": ident,
+                    "name": meta["name"],
+                    "kind": meta["kind"],
+                    "side": side,
+                    "zone": zone,
+                    "nx": nx,
+                    "ny": ny,
+                    "orientation": orient,
+                    "power": meta.get("power"),
+                    "durability": meta.get("durability"),
+                    "strike": meta.get("strike"),
+                    "rulesText": meta.get("rulesText"),
+                    "_bridged": False,
+                }
+            )
+        raw_frames.append(entries)
 
-            card_entry = {
-                "trackId": tid,
-                "cardId": cid,
-                "name": meta["name"],
-                "kind": meta["kind"],
-                "side": side,
-                "zone": zone,
-                "nx": nx,
-                "ny": ny,
-                "orientation": orient,
-                "power": meta.get("power"),
-                "durability": meta.get("durability"),
-                "strike": meta.get("strike"),
-                "rulesText": meta.get("rulesText"),
-            }
+    stabilized_frames = _stabilize_frame_entries(raw_frames, effective_grace)
+
+    prev_tracks: dict[str, dict[str, Any]] = {}
+    prev_souls: dict[str, tuple[int, int, int]] = {"p1": (0, 0, 0), "p2": (0, 0, 0)}
+    max_copies: dict[str, dict[str, int]] = {"p1": {}, "p2": {}}
+    grave_seen: dict[str, list[str]] = {"p1": [], "p2": []}
+    seen_card_ids: set[str] = set()
+
+    frame_states: list[dict[str, Any]] = []
+    all_events: list[dict[str, Any]] = []
+
+    for rec_idx, entries in enumerate(stabilized_frames):
+        t_sec = frame_times[rec_idx]
+        live_ids: set[str] = set()
+        side_cards: dict[str, list[dict[str, Any]]] = {"p1": [], "p2": []}
+        frame_counts: dict[str, Counter[str]] = {"p1": Counter(), "p2": Counter()}
+        frame_events: list[dict[str, Any]] = []
+        stood_by_side: Counter[str] = Counter()
+
+        for card_entry in entries:
+            tid = card_entry["trackId"]
+            cid = card_entry["cardId"]
+            side = card_entry["side"]
+            zone = card_entry["zone"]
+            orient = card_entry["orientation"]
+            live_ids.add(tid)
+            seen_card_ids.add(cid)
             side_cards[side].append(card_entry)
             frame_counts[side][cid] += 1
             if zone == "graveyard" and cid not in grave_seen[side]:
@@ -411,52 +641,52 @@ def build_boardcast_from_records(
 
             prev = prev_tracks.get(tid)
             if prev is None:
-                effect_text = meta.get("rulesText") if meta.get("rulesText") and meta["kind"] != "soul" else None
-                if meta["kind"] == "pal" and zone == "base":
+                effect_text = card_entry.get("rulesText") if card_entry.get("rulesText") and card_entry["kind"] != "soul" else None
+                if card_entry["kind"] == "pal" and zone == "base":
                     frame_events.append(
                         {
                             "tSec": round(t_sec, 2),
                             "side": side,
                             "kind": "pal_deployed",
                             "cardId": cid,
-                            "cardName": meta["name"],
-                            "summary": f"{side.upper()} deployed {meta['name']}",
+                            "cardName": card_entry["name"],
+                            "summary": f"{side.upper()} deployed {card_entry['name']}",
                             **({"effectText": effect_text} if effect_text else {}),
                         }
                     )
-                elif meta["kind"] == "structure" and zone == "base":
+                elif card_entry["kind"] == "structure" and zone == "base":
                     frame_events.append(
                         {
                             "tSec": round(t_sec, 2),
                             "side": side,
                             "kind": "structure_built",
                             "cardId": cid,
-                            "cardName": meta["name"],
-                            "summary": f"{side.upper()} built {meta['name']}",
+                            "cardName": card_entry["name"],
+                            "summary": f"{side.upper()} built {card_entry['name']}",
                             **({"effectText": effect_text} if effect_text else {}),
                         }
                     )
-                elif meta["kind"] == "gear" and zone == "base":
+                elif card_entry["kind"] == "gear" and zone == "base":
                     frame_events.append(
                         {
                             "tSec": round(t_sec, 2),
                             "side": side,
                             "kind": "gear_played",
                             "cardId": cid,
-                            "cardName": meta["name"],
-                            "summary": f"{side.upper()} equipped {meta['name']}",
+                            "cardName": card_entry["name"],
+                            "summary": f"{side.upper()} equipped {card_entry['name']}",
                             **({"effectText": effect_text} if effect_text else {}),
                         }
                     )
-                elif meta["kind"] == "event":
+                elif card_entry["kind"] == "event":
                     frame_events.append(
                         {
                             "tSec": round(t_sec, 2),
                             "side": side,
                             "kind": "event_cast",
                             "cardId": cid,
-                            "cardName": meta["name"],
-                            "summary": f"{side.upper()} played {meta['name']}",
+                            "cardName": card_entry["name"],
+                            "summary": f"{side.upper()} played {card_entry['name']}",
                             **({"effectText": effect_text} if effect_text else {}),
                         }
                     )
@@ -464,16 +694,16 @@ def build_boardcast_from_records(
                 if prev["orientation"] != orient:
                     if orient == "stand":
                         stood_by_side[side] += 1
-                    if meta["kind"] != "soul":
+                    if card_entry["kind"] != "soul":
                         ev_doc: dict[str, Any] = {
                             "tSec": round(t_sec, 2),
                             "side": side,
                             "kind": "card_rested" if orient == "rest" else "card_stood",
                             "cardId": cid,
-                            "cardName": meta["name"],
-                            "summary": f"{side.upper()} {'rested' if orient == 'rest' else 'stood'} {meta['name']}",
+                            "cardName": card_entry["name"],
+                            "summary": f"{side.upper()} {'rested' if orient == 'rest' else 'stood'} {card_entry['name']}",
                         }
-                        if orient == "rest" and meta["kind"] == "pal":
+                        if orient == "rest" and card_entry["kind"] == "pal":
                             ev_doc["note"] = "attack_or_rest"
                         frame_events.append(ev_doc)
             prev_tracks[tid] = card_entry
@@ -706,6 +936,8 @@ def build_boardcast_from_records(
                         step_doc["targets"] = targets
                     if sub_effects:
                         step_doc["subEffects"] = sub_effects
+                    if enriched.get("casterNote"):
+                        step_doc["casterNote"] = str(enriched["casterNote"])
                     steps.append(step_doc)
 
             featured_card_ids: list[str] = []
@@ -817,6 +1049,7 @@ class BoardcastBuildSummary:
     turns: int
     events: int
     distinct_cards: int
+    split: str = "vertical"
 
 
 def generate_boardcast_from_jsonl(
@@ -834,15 +1067,19 @@ def generate_boardcast_from_jsonl(
     split: str = "vertical",
     min_turn_gap_sec: float = 12.0,
     sample_every_sec: float | None = None,
+    leave_grace_frames: int = 2,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> BoardcastBuildSummary:
     """Build and write a ``PalworldBoardcastV1`` JSON file from ``tabletopcv infer --board-graph`` JSONL."""
+    if split not in ("auto", "vertical", "horizontal"):
+        raise ValueError(f"split must be 'auto', 'vertical', or 'horizontal', got {split!r}")
     catalog = load_catalog(catalog_path)
     records = [
         json.loads(line)
         for line in jsonl_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    resolved_split = detect_table_split(records) if split == "auto" else split
     doc = build_boardcast_from_records(
         records,
         catalog,
@@ -853,9 +1090,10 @@ def generate_boardcast_from_jsonl(
         video_url=video_url,
         p1_label=p1_label,
         p2_label=p2_label,
-        split=split,
+        split=resolved_split,
         min_turn_gap_sec=min_turn_gap_sec,
         sample_every_sec=sample_every_sec,
+        leave_grace_frames=leave_grace_frames,
         homepage=homepage,
     )
     out_resolved = out_path.resolve()
@@ -867,4 +1105,5 @@ def generate_boardcast_from_jsonl(
         turns=len(doc["turns"]),
         events=len(doc["events"]),
         distinct_cards=len(doc["cards"]),
+        split=resolved_split,
     )

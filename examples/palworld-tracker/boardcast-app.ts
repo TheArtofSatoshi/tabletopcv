@@ -10,12 +10,15 @@ import {
   buildTurnForkCodes,
   type BoardcastActionTarget,
   type BoardcastEvent,
+  type BoardcastGearCard,
+  type BoardcastPalCard,
   type BoardcastSideBoard,
   type BoardcastStep,
+  type BoardcastStructureCard,
   type BoardcastTurn,
   type PalworldBoardcastV1,
 } from "./boardcast.js";
-import type { PalworldCatalogCardMeta, PalworldPlayerSide } from "./zones.js";
+import type { PalworldCatalogCardMeta, PalworldOrientation, PalworldPlayerSide } from "./zones.js";
 
 interface LibraryEntry {
   readonly id: string;
@@ -24,6 +27,28 @@ interface LibraryEntry {
   readonly turns?: number;
   readonly dataUrl: string;
 }
+
+type EditableCardZone = "pal" | "structure" | "gear";
+
+interface SelectedCardSlot {
+  readonly side: PalworldPlayerSide;
+  readonly zone: EditableCardZone;
+  readonly index: number;
+}
+
+type EditableBoardcastStep = BoardcastStep & {
+  readonly casterNote?: string;
+};
+
+type EditableBoardcastEvent = BoardcastEvent & {
+  readonly casterNote?: string;
+};
+
+type CardSlotMutation =
+  | { readonly kind: "replace"; readonly cardId: string }
+  | { readonly kind: "orientation"; readonly orientation: PalworldOrientation }
+  | { readonly kind: "damage"; readonly damageTaken: number }
+  | { readonly kind: "remove" };
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -37,8 +62,18 @@ const libraryWrapEl = byId<HTMLElement>("library-wrap");
 const librarySelectEl = byId<HTMLSelectElement>("library-select");
 const statusBadge = byId<HTMLElement>("status-badge");
 const boardcastFileInput = byId<HTMLInputElement>("boardcast-file");
+const editModeBtn = byId<HTMLButtonElement>("edit-mode-btn");
+const exportJsonBtn = byId<HTMLButtonElement>("export-json-btn");
 const flipBtn = byId<HTMLButtonElement>("flip-btn");
 const flipBtnLabel = byId<HTMLElement>("flip-btn-label");
+const editorBarEl = byId<HTMLFormElement>("editor-bar");
+const editTitleInput = byId<HTMLInputElement>("edit-title");
+const editEventInput = byId<HTMLInputElement>("edit-event");
+const editP1Input = byId<HTMLInputElement>("edit-p1");
+const editP2Input = byId<HTMLInputElement>("edit-p2");
+const editorDirtyStatusEl = byId<HTMLElement>("editor-dirty-status");
+const editorResetBtn = byId<HTMLButtonElement>("editor-reset-btn");
+const editorExportBtn = byId<HTMLButtonElement>("editor-export-btn");
 const turnReadoutEl = byId<HTMLElement>("turn-readout");
 const prevTurnBtn = byId<HTMLButtonElement>("prev-turn-btn");
 const nextTurnBtn = byId<HTMLButtonElement>("next-turn-btn");
@@ -93,6 +128,7 @@ const initialVideoOverride = params.get("video");
 const initialTurnParam = Number.parseInt(params.get("turn") ?? "", 10);
 
 let currentBoardcast: PalworldBoardcastV1 | null = null;
+let originalBoardcast: PalworldBoardcastV1 | null = null;
 let libraryMatches: LibraryEntry[] = [];
 let activeTurnIndex = 0;
 let activeStepIndex = -1; // -1 = turn overview; 0..steps.length-1 = specific intra-turn play
@@ -102,6 +138,9 @@ let eventScope: "turn" | "all" = "turn";
 let activeDeckSide: PalworldPlayerSide = "p1";
 let selectedCardId: string | null = null;
 let pinnedCardId: string | null = null;
+let editMode = false;
+let hasUnsavedEdits = false;
+let selectedSlot: SelectedCardSlot | null = null;
 
 // Live pre-fork Life overrides keyed by turnNumber -> { p1, p2 }
 const lifeOverrides = new Map<number, { p1: number; p2: number }>();
@@ -278,11 +317,11 @@ function findTurnIndexForTime(turns: readonly BoardcastTurn[], tSec: number): nu
 }
 
 /** Synthesize steps if an older `boardcast.json` lacks explicit `turn.steps`. */
-function getTurnSteps(turn: BoardcastTurn): readonly BoardcastStep[] {
-  if (turn.steps && turn.steps.length > 0) return turn.steps;
-  const fallback: BoardcastStep[] = [];
+function getTurnSteps(turn: BoardcastTurn): readonly EditableBoardcastStep[] {
+  if (turn.steps && turn.steps.length > 0) return turn.steps as readonly EditableBoardcastStep[];
+  const fallback: EditableBoardcastStep[] = [];
   for (let idx = 0; idx < turn.events.length; idx += 1) {
-    const ev = turn.events[idx]!;
+    const ev = turn.events[idx]! as EditableBoardcastEvent;
     if (ev.kind === "soul_economy_changed" && turn.events.some((e) => e.kind !== "soul_economy_changed")) {
       continue;
     }
@@ -296,6 +335,7 @@ function getTurnSteps(turn: BoardcastTurn): readonly BoardcastStep[] {
       actingSide: ev.side,
       ...(ev.targets ? { targets: ev.targets } : {}),
       ...(ev.subEffects ? { subEffects: ev.subEffects } : ev.effectText ? { subEffects: [ev.effectText] } : {}),
+      ...(ev.casterNote ? { casterNote: ev.casterNote } : {}),
       p1: turn.p1,
       p2: turn.p2,
     });
@@ -454,6 +494,7 @@ function handlePlaybackTimeSample(tSec: number): void {
   updateStreamClockDisplay(tSec);
   if (!currentBoardcast || !autoFollow) return;
   if (performance.now() < ignoreVideoSyncUntilMs) return;
+  if (editMode && playCalloutEl.contains(document.activeElement)) return;
   const matchedIdx = findTurnIndexForTime(currentBoardcast.turns, tSec);
   if (matchedIdx !== activeTurnIndex) {
     selectTurn(matchedIdx, { seekVideo: false, scrollChip: true, announceTurn: false });
@@ -472,7 +513,11 @@ function handlePlaybackTimeSample(tSec: number): void {
     }
     if (matchedStep !== activeStepIndex) {
       activeStepIndex = matchedStep;
+      selectedSlot = null;
       renderActiveTurn();
+      if (editMode) {
+        renderSpotlightForCurrentSelection();
+      }
     }
   }
 }
@@ -553,9 +598,792 @@ localVideoInput.addEventListener("change", () => {
   }
 });
 
+// --- Replay Editor Helpers & Export ---
+
+function recomputeSideBoardStats(board: BoardcastSideBoard): BoardcastSideBoard {
+  let totalPower = 0;
+  let standingStrike = 0;
+  for (const pal of board.pals) {
+    totalPower += pal.power ?? 0;
+    if (pal.orientation === "stand") {
+      standingStrike += pal.strike ?? 0;
+    }
+  }
+  return {
+    ...board,
+    totalPower,
+    standingStrike,
+  };
+}
+
+function buildSrcTagForTurn(doc: PalworldBoardcastV1, turn: BoardcastTurn): string | undefined {
+  const prefix = doc.source.youtubeId ?? doc.id;
+  if (!prefix) return undefined;
+  return `${prefix}@${Math.max(0, Math.floor(turn.snapshotSec ?? turn.tStartSec))}`;
+}
+
+function rebuildTurnWithForks(doc: PalworldBoardcastV1, turn: BoardcastTurn): BoardcastTurn {
+  const p1Label = doc.players.p1.trim() || turn.p1.label || "Player 1";
+  const p2Label = doc.players.p2.trim() || turn.p2.label || "Player 2";
+  const ov = lifeOverrides.get(turn.turnNumber);
+  const nextP1 = recomputeSideBoardStats({
+    ...turn.p1,
+    label: p1Label,
+    life: ov ? ov.p1 : turn.p1.life,
+  });
+  const nextP2 = recomputeSideBoardStats({
+    ...turn.p2,
+    label: p2Label,
+    life: ov ? ov.p2 : turn.p2.life,
+  });
+  const forks = buildTurnForkCodes(
+    {
+      turnNumber: turn.turnNumber,
+      activePlayer: turn.activePlayer,
+      timeOfDay: turn.timeOfDay,
+      p1: nextP1,
+      p2: nextP2,
+    },
+    p1Label,
+    p2Label,
+    doc.inferredDecks.p1,
+    doc.inferredDecks.p2,
+    buildSrcTagForTurn(doc, turn),
+  );
+  return {
+    ...turn,
+    p1: nextP1,
+    p2: nextP2,
+    ...forks,
+  };
+}
+
+function syncEditorUiState(): void {
+  const hasDoc = currentBoardcast !== null;
+  editModeBtn.disabled = !hasDoc;
+  editModeBtn.classList.toggle("is-active", editMode && hasDoc);
+  editModeBtn.setAttribute("aria-pressed", String(editMode && hasDoc));
+  editorBarEl.hidden = !editMode || !hasDoc;
+  exportJsonBtn.hidden = !hasDoc || editMode || !hasUnsavedEdits;
+  exportJsonBtn.disabled = !hasDoc;
+  editorExportBtn.disabled = !hasDoc;
+  editorResetBtn.disabled = !hasDoc || !hasUnsavedEdits;
+  editorDirtyStatusEl.classList.toggle("is-dirty", hasUnsavedEdits);
+  editorDirtyStatusEl.textContent = hasUnsavedEdits ? "Unsaved edits" : "No edits yet";
+}
+
+function syncEditorBarInputs(): void {
+  if (!currentBoardcast) {
+    editTitleInput.value = "";
+    editEventInput.value = "";
+    editP1Input.value = "";
+    editP2Input.value = "";
+    return;
+  }
+  editTitleInput.value = currentBoardcast.title;
+  editEventInput.value = currentBoardcast.event ?? "";
+  editP1Input.value = currentBoardcast.players.p1;
+  editP2Input.value = currentBoardcast.players.p2;
+}
+
+function markDirty(): void {
+  hasUnsavedEdits = true;
+  syncEditorUiState();
+}
+
+function getActiveBoardForSide(turn: BoardcastTurn, side: PalworldPlayerSide): BoardcastSideBoard {
+  const steps = getTurnSteps(turn);
+  const activeStep = activeStepIndex >= 0 && activeStepIndex < steps.length ? steps[activeStepIndex]! : null;
+  return activeStep ? activeStep[side] : turn[side];
+}
+
+function getSlotCard(
+  board: BoardcastSideBoard,
+  slot: SelectedCardSlot,
+): BoardcastPalCard | BoardcastStructureCard | BoardcastGearCard | null {
+  if (slot.zone === "pal") return board.pals[slot.index] ?? null;
+  if (slot.zone === "structure") return board.structures[slot.index] ?? null;
+  return board.gears[slot.index] ?? null;
+}
+
+function applyMutationToSideBoard(
+  board: BoardcastSideBoard,
+  zone: EditableCardZone,
+  index: number,
+  mutation: CardSlotMutation,
+): BoardcastSideBoard {
+  if (zone === "pal") {
+    const existing = board.pals[index];
+    if (!existing) return board;
+    let nextPals: BoardcastPalCard[];
+    if (mutation.kind === "remove") {
+      nextPals = board.pals.filter((_, i) => i !== index);
+    } else {
+      let updated: BoardcastPalCard;
+      if (mutation.kind === "replace") {
+        const meta = resolveCardMeta(mutation.cardId);
+        updated = {
+          ...existing,
+          cardId: meta.id,
+          name: meta.name,
+          power: meta.power ?? null,
+          strike: meta.strike ?? null,
+        };
+      } else if (mutation.kind === "orientation") {
+        updated = { ...existing, orientation: mutation.orientation };
+      } else {
+        const clamped = Math.max(0, Math.min(3000, Math.round(mutation.damageTaken / 100) * 100));
+        const { damageTaken: _prevDamage, ...rest } = existing;
+        updated = clamped > 0 ? { ...rest, damageTaken: clamped } : rest;
+      }
+      nextPals = board.pals.map((c, i) => (i === index ? updated : c));
+    }
+    return recomputeSideBoardStats({ ...board, pals: nextPals });
+  }
+
+  if (zone === "structure") {
+    const existing = board.structures[index];
+    if (!existing) return board;
+    let nextStructs: BoardcastStructureCard[];
+    if (mutation.kind === "remove") {
+      nextStructs = board.structures.filter((_, i) => i !== index);
+    } else {
+      let updated: BoardcastStructureCard;
+      if (mutation.kind === "replace") {
+        const meta = resolveCardMeta(mutation.cardId);
+        updated = {
+          ...existing,
+          cardId: meta.id,
+          name: meta.name,
+          durability: meta.durability ?? null,
+        };
+      } else if (mutation.kind === "orientation") {
+        updated = { ...existing, orientation: mutation.orientation };
+      } else {
+        const clamped = Math.max(0, Math.min(3000, Math.round(mutation.damageTaken / 100) * 100));
+        const { damageTaken: _prevDamage, ...rest } = existing;
+        updated = clamped > 0 ? { ...rest, damageTaken: clamped } : rest;
+      }
+      nextStructs = board.structures.map((c, i) => (i === index ? updated : c));
+    }
+    return recomputeSideBoardStats({ ...board, structures: nextStructs });
+  }
+
+  const existing = board.gears[index];
+  if (!existing) return board;
+  let nextGears: BoardcastGearCard[];
+  if (mutation.kind === "remove") {
+    nextGears = board.gears.filter((_, i) => i !== index);
+  } else if (mutation.kind === "replace") {
+    const meta = resolveCardMeta(mutation.cardId);
+    const updated: BoardcastGearCard = {
+      ...existing,
+      cardId: meta.id,
+      name: meta.name,
+    };
+    nextGears = board.gears.map((c, i) => (i === index ? updated : c));
+  } else if (mutation.kind === "orientation") {
+    const updated: BoardcastGearCard = { ...existing, orientation: mutation.orientation };
+    nextGears = board.gears.map((c, i) => (i === index ? updated : c));
+  } else {
+    return board;
+  }
+  return recomputeSideBoardStats({ ...board, gears: nextGears });
+}
+
+function findMatchingZoneIndex(
+  board: BoardcastSideBoard,
+  zone: EditableCardZone,
+  preferredIndex: number,
+  targetCardId: string,
+  targetOrientation: PalworldOrientation,
+): number {
+  const list = zone === "pal" ? board.pals : zone === "structure" ? board.structures : board.gears;
+  const preferred = list[preferredIndex];
+  if (preferred && preferred.cardId === targetCardId && preferred.orientation === targetOrientation) {
+    return preferredIndex;
+  }
+  if (preferred && preferred.cardId === targetCardId) {
+    return preferredIndex;
+  }
+  return list.findIndex((c) => c.cardId === targetCardId);
+}
+
+function applyCardSlotEdit(slot: SelectedCardSlot, mutation: CardSlotMutation, restoreFocusId?: string): void {
+  if (!currentBoardcast) return;
+  const turn = currentBoardcast.turns[activeTurnIndex];
+  if (!turn) return;
+
+  const hasExplicitSteps = Boolean(turn.steps && turn.steps.length > 0);
+  const editingExplicitStep = hasExplicitSteps && activeStepIndex >= 0 && activeStepIndex < (turn.steps?.length ?? 0);
+  const sourceBoard = editingExplicitStep && turn.steps ? turn.steps[activeStepIndex]![slot.side] : turn[slot.side];
+  const oldCard = getSlotCard(sourceBoard, slot);
+  if (!oldCard) return;
+
+  let updatedTurn: BoardcastTurn;
+  if (editingExplicitStep && turn.steps) {
+    const step = turn.steps[activeStepIndex]!;
+    const nextStepSide = applyMutationToSideBoard(step[slot.side], slot.zone, slot.index, mutation);
+    const nextSteps = turn.steps.map((s, i) => (i === activeStepIndex ? { ...s, [slot.side]: nextStepSide } : s));
+
+    const matchIdx = findMatchingZoneIndex(turn[slot.side], slot.zone, slot.index, oldCard.cardId, oldCard.orientation);
+    const nextTurnSide =
+      matchIdx >= 0 ? applyMutationToSideBoard(turn[slot.side], slot.zone, matchIdx, mutation) : turn[slot.side];
+
+    updatedTurn = rebuildTurnWithForks(currentBoardcast, {
+      ...turn,
+      [slot.side]: nextTurnSide,
+      steps: nextSteps,
+    });
+  } else {
+    const nextTurnSide = applyMutationToSideBoard(turn[slot.side], slot.zone, slot.index, mutation);
+    updatedTurn = rebuildTurnWithForks(currentBoardcast, {
+      ...turn,
+      [slot.side]: nextTurnSide,
+    });
+  }
+
+  if (updatedTurn.featuredCardIds && (mutation.kind === "replace" || mutation.kind === "remove")) {
+    const stillPresent = [updatedTurn.p1, updatedTurn.p2].some(
+      (sideBoard) =>
+        sideBoard.pals.some((c) => c.cardId === oldCard.cardId) ||
+        sideBoard.structures.some((c) => c.cardId === oldCard.cardId) ||
+        sideBoard.gears.some((c) => c.cardId === oldCard.cardId),
+    );
+    if (!stillPresent && updatedTurn.featuredCardIds.includes(oldCard.cardId)) {
+      const nextFeatured: string[] = [];
+      for (const cid of updatedTurn.featuredCardIds) {
+        const mapped = cid === oldCard.cardId ? (mutation.kind === "replace" ? mutation.cardId : null) : cid;
+        if (mapped && !nextFeatured.includes(mapped)) {
+          nextFeatured.push(mapped);
+        }
+      }
+      updatedTurn = { ...updatedTurn, featuredCardIds: nextFeatured };
+    }
+  }
+
+  const nextTurns = currentBoardcast.turns.map((t, i) => (i === activeTurnIndex ? updatedTurn : t));
+  currentBoardcast = { ...currentBoardcast, turns: nextTurns };
+  markDirty();
+
+  if (mutation.kind === "remove") {
+    selectedSlot = null;
+    pinnedCardId = null;
+    selectedCardId = null;
+    renderTurnStrip();
+    renderActiveTurn();
+    if (!selectedCardId) {
+      resetSpotlightEmpty();
+    }
+    announce("Removed card from active turn");
+    return;
+  }
+
+  if (mutation.kind === "replace") {
+    pinnedCardId = mutation.cardId;
+    selectedCardId = mutation.cardId;
+  }
+
+  renderTurnStrip();
+  renderActiveTurn();
+  renderSpotlightForCurrentSelection(restoreFocusId);
+}
+
+function findGlobalEventIndex(
+  doc: PalworldBoardcastV1,
+  turnIdx: number,
+  turnEventIdx: number,
+  prevEvent: BoardcastEvent,
+  turnNumber: number,
+): number {
+  let offset = 0;
+  for (let i = 0; i < turnIdx; i += 1) {
+    offset += doc.turns[i]!.events.length;
+  }
+  const candidateIdx = offset + turnEventIdx;
+  const candidate = doc.events[candidateIdx];
+  if (
+    candidate &&
+    candidate.tSec === prevEvent.tSec &&
+    candidate.side === prevEvent.side &&
+    candidate.kind === prevEvent.kind &&
+    candidate.cardId === prevEvent.cardId
+  ) {
+    return candidateIdx;
+  }
+  return doc.events.findIndex(
+    (e) =>
+      (e.turnNumber === undefined || e.turnNumber === turnNumber) &&
+      e.tSec === prevEvent.tSec &&
+      e.side === prevEvent.side &&
+      e.kind === prevEvent.kind &&
+      e.summary === prevEvent.summary,
+  );
+}
+
+function updateActiveStepAnnotation(field: "headline" | "casterNote", value: string): void {
+  if (!currentBoardcast) return;
+  const turn = currentBoardcast.turns[activeTurnIndex];
+  if (!turn) return;
+  const steps = getTurnSteps(turn);
+  const step = activeStepIndex >= 0 && activeStepIndex < steps.length ? steps[activeStepIndex]! : null;
+  if (!step) return;
+
+  const hasExplicitSteps = Boolean(turn.steps && turn.steps.length > 0);
+  const nextSteps =
+    hasExplicitSteps && turn.steps
+      ? turn.steps.map((s, idx): EditableBoardcastStep => {
+          if (idx !== activeStepIndex) return s as EditableBoardcastStep;
+          const prev = s as EditableBoardcastStep;
+          if (field === "headline") {
+            return { ...prev, headline: value };
+          }
+          const { casterNote: _prevNote, ...rest } = prev;
+          return value.trim().length > 0 ? { ...rest, casterNote: value } : rest;
+        })
+      : turn.steps;
+
+  const evIdx = step.eventIndex;
+  const prevEv = evIdx >= 0 && evIdx < turn.events.length ? (turn.events[evIdx]! as EditableBoardcastEvent) : null;
+  let nextTurnEvents: readonly BoardcastEvent[] = turn.events;
+  let nextDocEvents: readonly BoardcastEvent[] = currentBoardcast.events;
+
+  if (prevEv) {
+    let updatedEv: EditableBoardcastEvent;
+    if (field === "headline") {
+      updatedEv = { ...prevEv, summary: value };
+    } else {
+      const { casterNote: _prevNote, ...rest } = prevEv;
+      updatedEv = value.trim().length > 0 ? { ...rest, casterNote: value } : rest;
+    }
+    nextTurnEvents = turn.events.map((e, i) => (i === evIdx ? updatedEv : e));
+    const globalIdx = findGlobalEventIndex(currentBoardcast, activeTurnIndex, evIdx, prevEv, turn.turnNumber);
+    if (globalIdx >= 0) {
+      nextDocEvents = currentBoardcast.events.map((e, i) => (i === globalIdx ? updatedEv : e));
+    }
+  }
+
+  const updatedTurn: BoardcastTurn = {
+    ...turn,
+    events: nextTurnEvents,
+    ...(nextSteps ? { steps: nextSteps } : {}),
+  };
+  const nextTurns = currentBoardcast.turns.map((t, i) => (i === activeTurnIndex ? updatedTurn : t));
+  currentBoardcast = {
+    ...currentBoardcast,
+    turns: nextTurns,
+    events: nextDocEvents,
+  };
+  markDirty();
+  renderEventLog();
+}
+
+function updateMatchMetadata(field: "title" | "event" | "p1" | "p2", value: string): void {
+  if (!currentBoardcast) return;
+
+  if (field === "title") {
+    currentBoardcast = { ...currentBoardcast, title: value };
+    const displayTitle = value.trim() || currentBoardcast.id || "Palworld TCG Replay";
+    matchTitleEl.textContent = displayTitle;
+    document.title = `${displayTitle} · Palworld Boardcast`;
+    const activeOpt = librarySelectEl.selectedOptions[0];
+    if (activeOpt && libraryMatches.length > 1) {
+      activeOpt.textContent =
+        currentBoardcast.turns.length > 0 ? `${displayTitle} (${currentBoardcast.turns.length}T)` : displayTitle;
+    }
+    markDirty();
+    return;
+  }
+
+  if (field === "event") {
+    const trimmed = value.trim();
+    const { event: _prevEvent, ...rest } = currentBoardcast;
+    currentBoardcast = trimmed.length > 0 ? { ...rest, event: value } : rest;
+    matchEventEl.textContent = trimmed;
+    matchEventEl.hidden = trimmed.length === 0;
+    markDirty();
+    return;
+  }
+
+  const nextPlayers = {
+    p1: field === "p1" ? value : currentBoardcast.players.p1,
+    p2: field === "p2" ? value : currentBoardcast.players.p2,
+  };
+  const resolvedP1 = nextPlayers.p1.trim() || "Player 1";
+  const resolvedP2 = nextPlayers.p2.trim() || "Player 2";
+
+  const nextTurns = currentBoardcast.turns.map((turn): BoardcastTurn => {
+    const nextSteps = turn.steps?.map((s) => ({
+      ...s,
+      p1: { ...s.p1, label: resolvedP1 },
+      p2: { ...s.p2, label: resolvedP2 },
+    }));
+    return {
+      ...turn,
+      p1: { ...turn.p1, label: resolvedP1 },
+      p2: { ...turn.p2, label: resolvedP2 },
+      ...(nextSteps ? { steps: nextSteps } : {}),
+    };
+  });
+
+  currentBoardcast = {
+    ...currentBoardcast,
+    players: nextPlayers,
+    turns: nextTurns,
+  };
+  markDirty();
+  renderTurnStrip();
+  renderActiveTurn();
+  renderInferredDeckPanel();
+}
+
+function buildExportableBoardcast(): PalworldBoardcastV1 | null {
+  if (!currentBoardcast) return null;
+  const p1Label = currentBoardcast.players.p1.trim() || "Player 1";
+  const p2Label = currentBoardcast.players.p2.trim() || "Player 2";
+  const trimmedEvent = currentBoardcast.event?.trim() ?? "";
+
+  const cleanEvent = (ev: BoardcastEvent): EditableBoardcastEvent => {
+    const note = (ev as EditableBoardcastEvent).casterNote?.trim();
+    const { casterNote: _drop, ...rest } = ev as EditableBoardcastEvent;
+    return note ? { ...rest, casterNote: note } : rest;
+  };
+
+  const exportedTurns: BoardcastTurn[] = currentBoardcast.turns.map((turn) => {
+    const ov = lifeOverrides.get(turn.turnNumber);
+    const nextP1 = recomputeSideBoardStats({
+      ...turn.p1,
+      label: p1Label,
+      life: ov ? ov.p1 : turn.p1.life,
+    });
+    const nextP2 = recomputeSideBoardStats({
+      ...turn.p2,
+      label: p2Label,
+      life: ov ? ov.p2 : turn.p2.life,
+    });
+    const nextSteps = turn.steps?.map((s): EditableBoardcastStep => {
+      const stepNote = (s as EditableBoardcastStep).casterNote?.trim();
+      const { casterNote: _drop, ...rest } = s as EditableBoardcastStep;
+      return {
+        ...rest,
+        p1: recomputeSideBoardStats({
+          ...s.p1,
+          label: p1Label,
+          life: ov ? ov.p1 : s.p1.life,
+        }),
+        p2: recomputeSideBoardStats({
+          ...s.p2,
+          label: p2Label,
+          life: ov ? ov.p2 : s.p2.life,
+        }),
+        ...(stepNote ? { casterNote: stepNote } : {}),
+      };
+    });
+    const forks = buildTurnForkCodes(
+      {
+        turnNumber: turn.turnNumber,
+        activePlayer: turn.activePlayer,
+        timeOfDay: turn.timeOfDay,
+        p1: nextP1,
+        p2: nextP2,
+      },
+      p1Label,
+      p2Label,
+      currentBoardcast!.inferredDecks.p1,
+      currentBoardcast!.inferredDecks.p2,
+      buildSrcTagForTurn(currentBoardcast!, turn),
+    );
+    return {
+      ...turn,
+      p1: nextP1,
+      p2: nextP2,
+      events: turn.events.map(cleanEvent),
+      ...(nextSteps ? { steps: nextSteps } : {}),
+      ...forks,
+    };
+  });
+
+  const { event: _prevEvent, ...baseDoc } = currentBoardcast;
+  return {
+    ...baseDoc,
+    title: currentBoardcast.title.trim() || currentBoardcast.id || "Palworld TCG Replay",
+    ...(trimmedEvent ? { event: trimmedEvent } : {}),
+    players: { p1: p1Label, p2: p2Label },
+    turns: exportedTurns,
+    events: currentBoardcast.events.map(cleanEvent),
+  };
+}
+
+function exportEditedBoardcast(): void {
+  const exported = buildExportableBoardcast();
+  if (!exported) return;
+
+  const rawSlug = (exported.id || exported.title || "boardcast").trim();
+  const slug = rawSlug.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "boardcast";
+  const filename = `${slug}-edited.json`;
+
+  const json = JSON.stringify(exported);
+  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+  setStatus("ready", `Exported ${filename}`);
+  announce(`Downloaded ${filename}`);
+}
+
+function resetAllEdits(): void {
+  if (!originalBoardcast) return;
+  currentBoardcast = structuredClone(originalBoardcast);
+  lifeOverrides.clear();
+  hasUnsavedEdits = false;
+  selectedSlot = null;
+  pinnedCardId = null;
+  selectedCardId = null;
+
+  matchTitleEl.textContent = currentBoardcast.title || currentBoardcast.id || "Palworld TCG Replay";
+  document.title = `${matchTitleEl.textContent} · Palworld Boardcast`;
+  if (currentBoardcast.event) {
+    matchEventEl.textContent = currentBoardcast.event;
+    matchEventEl.hidden = false;
+  } else {
+    matchEventEl.textContent = "";
+    matchEventEl.hidden = true;
+  }
+
+  syncEditorBarInputs();
+  syncEditorUiState();
+  renderLibrarySelector();
+  renderTurnStrip();
+  renderActiveTurn();
+  renderInferredDeckPanel();
+  if (!selectedCardId) {
+    resetSpotlightEmpty();
+  }
+  setStatus("ready", `${currentBoardcast.turns.length} turns · Reset edits`);
+  announce("Reset all replay edits to original JSON");
+}
+
+function toggleEditMode(): void {
+  if (!currentBoardcast) return;
+  editMode = !editMode;
+  syncEditorBarInputs();
+  syncEditorUiState();
+  renderActiveTurn();
+  renderSpotlightForCurrentSelection();
+  announce(editMode ? "Replay edit mode enabled" : "Replay edit mode disabled");
+}
+
 // --- Spotlight Inspector ---
 
-function renderSpotlight(cardId: string | null, fallbackName?: string | null): void {
+function resetSpotlightEmpty(): void {
+  spotlightIdEl.textContent = "—";
+  clearEl(spotlightBody);
+  const empty = document.createElement("p");
+  empty.className = "empty-note";
+  empty.textContent =
+    "Click or hover any card on the mirror board or event log to inspect art, stats, and rules.";
+  spotlightBody.appendChild(empty);
+  if (editMode) {
+    const hint = document.createElement("p");
+    hint.className = "slot-edit-hint";
+    hint.textContent = "Click any card on the digital mirror board to edit its card ID, orientation, damage, or remove it.";
+    spotlightBody.appendChild(hint);
+  }
+}
+
+function buildSortedCatalogCards(currentCardId: string, currentName: string): readonly PalworldCatalogCardMeta[] {
+  const entries = new Map<string, PalworldCatalogCardMeta>();
+  if (currentBoardcast) {
+    for (const meta of Object.values(currentBoardcast.cards)) {
+      entries.set(meta.id, meta);
+    }
+  }
+  if (!entries.has(currentCardId)) {
+    entries.set(currentCardId, resolveCardMeta(currentCardId, currentName));
+  }
+  return Array.from(entries.values()).sort((a, b) => {
+    const cmp = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+  });
+}
+
+function appendSlotEditorToSpotlight(slot: SelectedCardSlot): void {
+  if (!editMode || !currentBoardcast) return;
+  const turn = currentBoardcast.turns[activeTurnIndex];
+  if (!turn) return;
+  const board = getActiveBoardForSide(turn, slot.side);
+  const card = getSlotCard(board, slot);
+  if (!card) return;
+
+  const editor = document.createElement("div");
+  editor.id = "slot-editor";
+  editor.className = "slot-editor";
+  editor.setAttribute("role", "group");
+  editor.setAttribute("aria-labelledby", "slot-editor-heading");
+
+  const head = document.createElement("div");
+  head.className = "slot-editor-head";
+  const heading = document.createElement("span");
+  heading.id = "slot-editor-heading";
+  heading.className = "slot-editor-title";
+  heading.textContent = "Edit card slot";
+  const metaTag = document.createElement("span");
+  metaTag.className = "slot-editor-meta";
+  const zoneLabel = slot.zone === "pal" ? "Pal" : slot.zone === "structure" ? "Structure" : "Gear";
+  metaTag.textContent = `${slot.side.toUpperCase()} · ${zoneLabel} #${slot.index + 1}`;
+  head.appendChild(heading);
+  head.appendChild(metaTag);
+  editor.appendChild(head);
+
+  // Replace card ID <select>
+  const cardField = document.createElement("div");
+  cardField.className = "slot-field";
+  const cardLabel = document.createElement("label");
+  cardLabel.htmlFor = "slot-card-select";
+  cardLabel.className = "slot-field-label";
+  cardLabel.textContent = "Replace card ID";
+  const cardSelect = document.createElement("select");
+  cardSelect.id = "slot-card-select";
+  cardSelect.name = "slotCardId";
+  cardSelect.className = "slot-select";
+  for (const optionMeta of buildSortedCatalogCards(card.cardId, card.name)) {
+    const opt = document.createElement("option");
+    opt.value = optionMeta.id;
+    opt.textContent = `${optionMeta.name} (${optionMeta.id})`;
+    if (optionMeta.id === card.cardId) {
+      opt.selected = true;
+    }
+    cardSelect.appendChild(opt);
+  }
+  cardSelect.addEventListener("change", () => {
+    const nextId = cardSelect.value;
+    if (nextId && nextId !== card.cardId) {
+      applyCardSlotEdit(slot, { kind: "replace", cardId: nextId }, "slot-card-select");
+    }
+  });
+  cardField.appendChild(cardLabel);
+  cardField.appendChild(cardSelect);
+  editor.appendChild(cardField);
+
+  // Orientation toggle pair: Standing / Rested
+  const orientRow = document.createElement("div");
+  orientRow.className = "slot-field-row";
+  const orientLabel = document.createElement("span");
+  orientLabel.className = "slot-field-label";
+  orientLabel.textContent = "Orientation";
+  const orientGroup = document.createElement("div");
+  orientGroup.className = "slot-orient-group";
+  orientGroup.setAttribute("role", "group");
+  orientGroup.setAttribute("aria-label", "Card orientation");
+
+  const standBtn = document.createElement("button");
+  standBtn.id = "slot-orient-stand";
+  standBtn.type = "button";
+  standBtn.className = `mini-btn tab-btn${card.orientation === "stand" ? " is-active" : ""}`;
+  standBtn.setAttribute("aria-pressed", String(card.orientation === "stand"));
+  standBtn.textContent = "Standing";
+  standBtn.addEventListener("click", () => {
+    if (card.orientation !== "stand") {
+      applyCardSlotEdit(slot, { kind: "orientation", orientation: "stand" }, "slot-orient-stand");
+    }
+  });
+
+  const restBtn = document.createElement("button");
+  restBtn.id = "slot-orient-rest";
+  restBtn.type = "button";
+  restBtn.className = `mini-btn tab-btn${card.orientation === "rest" ? " is-active" : ""}`;
+  restBtn.setAttribute("aria-pressed", String(card.orientation === "rest"));
+  restBtn.textContent = "Rested";
+  restBtn.addEventListener("click", () => {
+    if (card.orientation !== "rest") {
+      applyCardSlotEdit(slot, { kind: "orientation", orientation: "rest" }, "slot-orient-rest");
+    }
+  });
+
+  orientGroup.appendChild(standBtn);
+  orientGroup.appendChild(restBtn);
+  orientRow.appendChild(orientLabel);
+  orientRow.appendChild(orientGroup);
+  editor.appendChild(orientRow);
+
+  // Damage taken stepper (0..3000 in 100 increments) for Pals & Structures
+  if (slot.zone === "pal" || slot.zone === "structure") {
+    const currentDamage = Math.max(
+      0,
+      Math.min(3000, Math.trunc((card as BoardcastPalCard | BoardcastStructureCard).damageTaken ?? 0)),
+    );
+    const dmgRow = document.createElement("div");
+    dmgRow.className = "slot-field-row";
+    const dmgLabel = document.createElement("span");
+    dmgLabel.className = "slot-field-label";
+    dmgLabel.textContent = "Damage taken";
+
+    const stepper = document.createElement("div");
+    stepper.className = "slot-dmg-stepper";
+
+    const decBtn = document.createElement("button");
+    decBtn.id = "slot-dmg-dec";
+    decBtn.type = "button";
+    decBtn.className = "slot-dmg-btn";
+    decBtn.textContent = "−";
+    decBtn.disabled = currentDamage <= 0;
+    decBtn.setAttribute("aria-label", "Decrease damage taken by 100");
+    decBtn.addEventListener("click", () => {
+      applyCardSlotEdit(slot, { kind: "damage", damageTaken: currentDamage - 100 }, "slot-dmg-dec");
+    });
+
+    const dmgVal = document.createElement("span");
+    dmgVal.id = "slot-dmg-val";
+    dmgVal.className = `slot-dmg-value${currentDamage > 0 ? " has-damage" : ""}`;
+    dmgVal.textContent = String(currentDamage);
+
+    const incBtn = document.createElement("button");
+    incBtn.id = "slot-dmg-inc";
+    incBtn.type = "button";
+    incBtn.className = "slot-dmg-btn";
+    incBtn.textContent = "+";
+    incBtn.disabled = currentDamage >= 3000;
+    incBtn.setAttribute("aria-label", "Increase damage taken by 100");
+    incBtn.addEventListener("click", () => {
+      applyCardSlotEdit(slot, { kind: "damage", damageTaken: currentDamage + 100 }, "slot-dmg-inc");
+    });
+
+    stepper.appendChild(decBtn);
+    stepper.appendChild(dmgVal);
+    stepper.appendChild(incBtn);
+    dmgRow.appendChild(dmgLabel);
+    dmgRow.appendChild(stepper);
+    editor.appendChild(dmgRow);
+  }
+
+  // Quiet destructive action: Remove phantom card
+  const footer = document.createElement("div");
+  footer.className = "slot-editor-footer";
+  const removeBtn = document.createElement("button");
+  removeBtn.id = "slot-remove-btn";
+  removeBtn.type = "button";
+  removeBtn.className = "btn btn-sm btn-danger-quiet";
+  removeBtn.textContent = "Remove from turn";
+  removeBtn.addEventListener("click", () => {
+    applyCardSlotEdit(slot, { kind: "remove" });
+  });
+  footer.appendChild(removeBtn);
+  editor.appendChild(footer);
+
+  spotlightBody.appendChild(editor);
+}
+
+function renderSpotlight(
+  cardId: string | null,
+  fallbackName?: string | null,
+  slotForEditor: SelectedCardSlot | null = null,
+): void {
   if (!cardId) return;
   selectedCardId = cardId;
   const meta = resolveCardMeta(cardId, fallbackName);
@@ -616,23 +1444,71 @@ function renderSpotlight(cardId: string | null, fallbackName?: string | null): v
     link.appendChild(createSvgIcon("external"));
     spotlightBody.appendChild(link);
   }
+
+  if (editMode) {
+    if (slotForEditor) {
+      appendSlotEditorToSpotlight(slotForEditor);
+    } else {
+      const hint = document.createElement("p");
+      hint.className = "slot-edit-hint";
+      hint.textContent =
+        "Click any card on the digital mirror board to edit its card ID, orientation, damage, or remove it.";
+      spotlightBody.appendChild(hint);
+    }
+  }
+}
+
+function renderSpotlightForCurrentSelection(restoreFocusId?: string): void {
+  if (selectedSlot && currentBoardcast) {
+    const turn = currentBoardcast.turns[activeTurnIndex];
+    if (turn) {
+      const board = getActiveBoardForSide(turn, selectedSlot.side);
+      const card = getSlotCard(board, selectedSlot);
+      if (card) {
+        renderSpotlight(card.cardId, card.name, selectedSlot);
+        if (restoreFocusId) {
+          const target = document.getElementById(restoreFocusId);
+          if (target instanceof HTMLElement && !target.hasAttribute("disabled")) {
+            target.focus();
+          }
+        }
+        return;
+      }
+    }
+    selectedSlot = null;
+  }
+  if (pinnedCardId || selectedCardId) {
+    renderSpotlight(pinnedCardId ?? selectedCardId, null, null);
+  } else {
+    resetSpotlightEmpty();
+  }
 }
 
 function previewCard(cardId: string, fallbackName?: string | null): void {
   if (pinnedCardId) return;
-  renderSpotlight(cardId, fallbackName);
+  renderSpotlight(cardId, fallbackName, null);
 }
 
-function inspectCard(cardId: string, fallbackName?: string | null): void {
+function inspectCard(
+  cardId: string,
+  fallbackName?: string | null,
+  slot: SelectedCardSlot | null = null,
+): void {
   pinnedCardId = cardId;
-  renderSpotlight(cardId, fallbackName);
+  selectedSlot = slot;
+  renderSpotlight(cardId, fallbackName, slot);
   updateSelectedCardHighlights();
 }
 
 function updateSelectedCardHighlights(): void {
   const buttons = document.querySelectorAll<HTMLButtonElement>(".board-card[data-card-id]");
   for (const btn of buttons) {
-    btn.classList.toggle("is-selected", btn.dataset.cardId === pinnedCardId);
+    const matched = selectedSlot
+      ? btn.dataset.side === selectedSlot.side &&
+        btn.dataset.zone === selectedSlot.zone &&
+        btn.dataset.slotIndex === String(selectedSlot.index)
+      : btn.dataset.cardId === pinnedCardId;
+    btn.classList.toggle("is-selected", matched);
   }
 }
 
@@ -763,7 +1639,11 @@ function drawBoardArrows(step: BoardcastStep | null): void {
 
 // --- Active Play / Effect Callout Rendering ---
 
-function renderPlayCallout(turn: BoardcastTurn, steps: readonly BoardcastStep[], step: BoardcastStep | null): void {
+function renderPlayCallout(
+  turn: BoardcastTurn,
+  steps: readonly EditableBoardcastStep[],
+  step: EditableBoardcastStep | null,
+): void {
   const hasSteps = steps.length > 0;
   prevStepBtn.disabled = !hasSteps || activeStepIndex <= 0;
   nextStepBtn.disabled = !hasSteps || activeStepIndex >= steps.length - 1;
@@ -785,20 +1665,74 @@ function renderPlayCallout(turn: BoardcastTurn, steps: readonly BoardcastStep[],
   calloutStepBadgeEl.textContent = `Play ${activeStepIndex + 1} of ${steps.length}`;
   calloutTimeEl.textContent = formatTime(step.tSec);
 
-  const headRow = document.createElement("div");
-  headRow.className = "callout-headline-row";
+  if (editMode) {
+    const editor = document.createElement("div");
+    editor.className = "callout-editor";
 
-  if (step.actingCardId) {
-    const meta = resolveCardMeta(step.actingCardId);
-    const avatar = createCardArtElement(meta, "callout-avatar");
-    headRow.appendChild(avatar);
+    const headlineField = document.createElement("div");
+    headlineField.className = "callout-field";
+    const headlineLabel = document.createElement("label");
+    headlineLabel.htmlFor = "callout-headline-input";
+    headlineLabel.className = "callout-field-label";
+    headlineLabel.textContent = "Play headline";
+    const headlineRow = document.createElement("div");
+    headlineRow.className = "callout-headline-row";
+    if (step.actingCardId) {
+      const meta = resolveCardMeta(step.actingCardId);
+      headlineRow.appendChild(createCardArtElement(meta, "callout-avatar"));
+    }
+    const headlineInput = document.createElement("input");
+    headlineInput.id = "callout-headline-input";
+    headlineInput.name = "stepHeadline";
+    headlineInput.type = "text";
+    headlineInput.className = "callout-input";
+    headlineInput.autocomplete = "off";
+    headlineInput.value = step.headline;
+    headlineInput.addEventListener("input", () => {
+      updateActiveStepAnnotation("headline", headlineInput.value);
+    });
+    headlineRow.appendChild(headlineInput);
+    headlineField.appendChild(headlineLabel);
+    headlineField.appendChild(headlineRow);
+    editor.appendChild(headlineField);
+
+    const noteField = document.createElement("div");
+    noteField.className = "callout-field";
+    const noteLabel = document.createElement("label");
+    noteLabel.htmlFor = "callout-note-input";
+    noteLabel.className = "callout-field-label";
+    noteLabel.textContent = "Caster note (optional)";
+    const noteArea = document.createElement("textarea");
+    noteArea.id = "callout-note-input";
+    noteArea.name = "casterNote";
+    noteArea.rows = 2;
+    noteArea.className = "callout-textarea";
+    noteArea.placeholder = "Add optional broadcast commentary for this play...";
+    noteArea.value = step.casterNote ?? "";
+    noteArea.addEventListener("input", () => {
+      updateActiveStepAnnotation("casterNote", noteArea.value);
+    });
+    noteField.appendChild(noteLabel);
+    noteField.appendChild(noteArea);
+    editor.appendChild(noteField);
+
+    calloutBodyEl.appendChild(editor);
+  } else {
+    const headRow = document.createElement("div");
+    headRow.className = "callout-headline-row";
+
+    if (step.actingCardId) {
+      const meta = resolveCardMeta(step.actingCardId);
+      const avatar = createCardArtElement(meta, "callout-avatar");
+      headRow.appendChild(avatar);
+    }
+
+    const headline = document.createElement("div");
+    headline.className = "callout-headline";
+    headline.textContent = step.headline;
+    headRow.appendChild(headline);
+    calloutBodyEl.appendChild(headRow);
   }
-
-  const headline = document.createElement("div");
-  headline.className = "callout-headline";
-  headline.textContent = step.headline;
-  headRow.appendChild(headline);
-  calloutBodyEl.appendChild(headRow);
 
   const bullets = step.subEffects ?? [];
   if (bullets.length > 0) {
@@ -811,6 +1745,23 @@ function renderPlayCallout(turn: BoardcastTurn, steps: readonly BoardcastStep[],
       ul.appendChild(li);
     }
     calloutBodyEl.appendChild(ul);
+  }
+
+  if (!editMode) {
+    const casterNote = step.casterNote?.trim();
+    if (casterNote) {
+      const quote = document.createElement("blockquote");
+      quote.className = "callout-caster-note";
+      const lbl = document.createElement("span");
+      lbl.className = "callout-caster-label";
+      lbl.textContent = "Caster note";
+      const txt = document.createElement("p");
+      txt.className = "callout-caster-text";
+      txt.textContent = casterNote;
+      quote.appendChild(lbl);
+      quote.appendChild(txt);
+      calloutBodyEl.appendChild(quote);
+    }
   }
 }
 
@@ -825,7 +1776,9 @@ function getEffectiveLife(turn: BoardcastTurn, side: PalworldPlayerSide, board: 
 function adjustTurnLife(turn: BoardcastTurn, side: PalworldPlayerSide, delta: number): void {
   const curr = lifeOverrides.get(turn.turnNumber) ?? { p1: turn.p1.life, p2: turn.p2.life };
   const nextVal = Math.max(1, Math.min(10, curr[side] + delta));
+  if (nextVal === curr[side]) return;
   lifeOverrides.set(turn.turnNumber, { ...curr, [side]: nextVal });
+  markDirty();
   renderActiveTurn();
 }
 
@@ -993,7 +1946,7 @@ function renderSideBoard(
 
       cardBtn.addEventListener("mouseenter", () => previewCard(tg.cardId, meta.name));
       cardBtn.addEventListener("focus", () => previewCard(tg.cardId, meta.name));
-      cardBtn.addEventListener("click", () => inspectCard(tg.cardId, meta.name));
+      cardBtn.addEventListener("click", () => inspectCard(tg.cardId, meta.name, null));
       palsGrid.appendChild(cardBtn);
       continue;
     }
@@ -1002,6 +1955,10 @@ function renderSideBoard(
     const meta = resolveCardMeta(pal.cardId, pal.name);
     const targetHit = targetByCardId.get(pal.cardId);
     const isActing = actingCardId === pal.cardId;
+    const isSelected = selectedSlot
+      ? selectedSlot.side === sideKey && selectedSlot.zone === "pal" && selectedSlot.index === slot
+      : pinnedCardId === pal.cardId;
+    const damageTaken = pal.damageTaken && pal.damageTaken > 0 ? pal.damageTaken : 0;
 
     const cardBtn = document.createElement("button");
     cardBtn.type = "button";
@@ -1009,15 +1966,18 @@ function renderSideBoard(
       `board-card pal-card${pal.orientation === "rest" ? " is-rested" : ""}` +
       `${isActing ? " is-acting-card" : ""}` +
       `${targetHit ? (targetHit.kind === "assign" ? " is-target-assign" : " is-target-card") : ""}` +
-      `${pinnedCardId === pal.cardId ? " is-selected" : ""}`;
+      `${isSelected ? " is-selected" : ""}`;
     cardBtn.dataset.cardId = pal.cardId;
     cardBtn.dataset.side = sideKey;
     cardBtn.dataset.zone = "pal";
+    cardBtn.dataset.slotIndex = String(slot);
     cardBtn.setAttribute(
       "aria-label",
       `${pal.name}, ${pal.orientation === "rest" ? "Rested" : "Standing"}${
         pal.power !== null ? `, Power ${pal.power}` : ""
-      }${pal.strike !== null ? `, Strike ${pal.strike}` : ""}`,
+      }${pal.strike !== null ? `, Strike ${pal.strike}` : ""}${
+        damageTaken > 0 ? `, ${damageTaken} damage taken` : ""
+      }`,
     );
 
     const frame = document.createElement("div");
@@ -1031,6 +1991,13 @@ function renderSideBoard(
     });
     frame.appendChild(img);
     frame.appendChild(fallback);
+
+    if (damageTaken > 0) {
+      const dmgChip = document.createElement("span");
+      dmgChip.className = "damage-chip";
+      dmgChip.textContent = `−${damageTaken}`;
+      frame.appendChild(dmgChip);
+    }
 
     if (pal.orientation === "rest") {
       const restTag = document.createElement("span");
@@ -1085,7 +2052,9 @@ function renderSideBoard(
 
     cardBtn.addEventListener("mouseenter", () => previewCard(pal.cardId, pal.name));
     cardBtn.addEventListener("focus", () => previewCard(pal.cardId, pal.name));
-    cardBtn.addEventListener("click", () => inspectCard(pal.cardId, pal.name));
+    cardBtn.addEventListener("click", () =>
+      inspectCard(pal.cardId, pal.name, { side: sideKey, zone: "pal", index: slot }),
+    );
     palsGrid.appendChild(cardBtn);
   }
   container.appendChild(palsGrid);
@@ -1103,20 +2072,33 @@ function renderSideBoard(
     if (board.structures.length > 0) {
       const structList = document.createElement("div");
       structList.className = "struct-list";
-      for (const st of board.structures) {
+      for (let stIdx = 0; stIdx < board.structures.length; stIdx += 1) {
+        const st = board.structures[stIdx]!;
         const meta = resolveCardMeta(st.cardId, st.name);
         const targetHit = targetByCardId.get(st.cardId);
         const isActing = actingCardId === st.cardId;
+        const isSelected = selectedSlot
+          ? selectedSlot.side === sideKey && selectedSlot.zone === "structure" && selectedSlot.index === stIdx
+          : pinnedCardId === st.cardId;
+        const damageTaken = st.damageTaken && st.damageTaken > 0 ? st.damageTaken : 0;
+
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className =
           `board-card struct-card${st.orientation === "rest" ? " is-rested" : ""}` +
           `${isActing ? " is-acting-card" : ""}` +
           `${targetHit ? " is-target-assign" : ""}` +
-          `${pinnedCardId === st.cardId ? " is-selected" : ""}`;
+          `${isSelected ? " is-selected" : ""}`;
         btn.dataset.cardId = st.cardId;
         btn.dataset.side = sideKey;
         btn.dataset.zone = "structure";
+        btn.dataset.slotIndex = String(stIdx);
+        btn.setAttribute(
+          "aria-label",
+          `${st.name}, ${st.orientation === "rest" ? "Rested" : "Standing"}${
+            st.durability !== null ? `, Durability ${st.durability}` : ""
+          }${damageTaken > 0 ? `, ${damageTaken} damage taken` : ""}`,
+        );
 
         const frame = document.createElement("div");
         frame.className = "card-art-frame";
@@ -1144,7 +2126,7 @@ function renderSideBoard(
         nm.textContent = st.name;
         metaBar.appendChild(nm);
 
-        if (st.durability !== null || targetHit) {
+        if (st.durability !== null || targetHit || damageTaken > 0) {
           const statLine = document.createElement("div");
           statLine.className = "card-stats-line";
           if (st.durability !== null) {
@@ -1152,6 +2134,12 @@ function renderSideBoard(
             dur.className = "stat-dur";
             dur.textContent = `Dur ${st.durability}`;
             statLine.appendChild(dur);
+          }
+          if (damageTaken > 0) {
+            const dmg = document.createElement("span");
+            dmg.className = "stat-dmg";
+            dmg.textContent = `−${damageTaken} dmg`;
+            statLine.appendChild(dmg);
           }
           if (targetHit) {
             const tgLbl = document.createElement("span");
@@ -1165,7 +2153,9 @@ function renderSideBoard(
 
         btn.addEventListener("mouseenter", () => previewCard(st.cardId, st.name));
         btn.addEventListener("focus", () => previewCard(st.cardId, st.name));
-        btn.addEventListener("click", () => inspectCard(st.cardId, st.name));
+        btn.addEventListener("click", () =>
+          inspectCard(st.cardId, st.name, { side: sideKey, zone: "structure", index: stIdx }),
+        );
         structList.appendChild(btn);
       }
       supportRow.appendChild(structList);
@@ -1174,22 +2164,29 @@ function renderSideBoard(
     if (board.gears.length > 0) {
       const gearList = document.createElement("div");
       gearList.className = "gear-list";
-      for (const gear of board.gears) {
+      for (let gIdx = 0; gIdx < board.gears.length; gIdx += 1) {
+        const gear = board.gears[gIdx]!;
+        const isSelected = selectedSlot
+          ? selectedSlot.side === sideKey && selectedSlot.zone === "gear" && selectedSlot.index === gIdx
+          : pinnedCardId === gear.cardId;
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = `board-card gear-card${gear.orientation === "rest" ? " is-rested" : ""}${
-          pinnedCardId === gear.cardId ? " is-selected" : ""
+          isSelected ? " is-selected" : ""
         }`;
         btn.dataset.cardId = gear.cardId;
         btn.dataset.side = sideKey;
         btn.dataset.zone = "gear";
+        btn.dataset.slotIndex = String(gIdx);
         const nm = document.createElement("span");
         nm.className = "card-name";
         nm.textContent = `${gear.name}${gear.orientation === "rest" ? " · Rested" : ""}`;
         btn.appendChild(nm);
         btn.addEventListener("mouseenter", () => previewCard(gear.cardId, gear.name));
         btn.addEventListener("focus", () => previewCard(gear.cardId, gear.name));
-        btn.addEventListener("click", () => inspectCard(gear.cardId, gear.name));
+        btn.addEventListener("click", () =>
+          inspectCard(gear.cardId, gear.name, { side: sideKey, zone: "gear", index: gIdx }),
+        );
         gearList.appendChild(btn);
       }
       supportRow.appendChild(gearList);
@@ -1343,7 +2340,7 @@ function computeActiveForkCodes(turn: BoardcastTurn, p1Board: BoardcastSideBoard
   if (!currentBoardcast) return null;
   const p1Life = getEffectiveLife(turn, "p1", p1Board);
   const p2Life = getEffectiveLife(turn, "p2", p2Board);
-  const hasOverride = lifeOverrides.has(turn.turnNumber) || activeStepIndex >= 0;
+  const hasOverride = hasUnsavedEdits || lifeOverrides.has(turn.turnNumber) || activeStepIndex >= 0;
   if (!hasOverride) {
     return {
       forkP1Code: turn.forkP1Code,
@@ -1352,9 +2349,7 @@ function computeActiveForkCodes(turn: BoardcastTurn, p1Board: BoardcastSideBoard
       forkP2Url: turn.forkP2Url,
     };
   }
-  const srcTag = `${currentBoardcast.source.youtubeId ?? currentBoardcast.id}@${Math.floor(
-    turn.snapshotSec ?? turn.tStartSec,
-  )}`;
+  const srcTag = buildSrcTagForTurn(currentBoardcast, turn);
   return buildTurnForkCodes(
     {
       turnNumber: turn.turnNumber,
@@ -1363,8 +2358,8 @@ function computeActiveForkCodes(turn: BoardcastTurn, p1Board: BoardcastSideBoard
       p1: { ...p1Board, life: p1Life },
       p2: { ...p2Board, life: p2Life },
     },
-    currentBoardcast.players.p1 || p1Board.label,
-    currentBoardcast.players.p2 || p2Board.label,
+    currentBoardcast.players.p1.trim() || p1Board.label,
+    currentBoardcast.players.p2.trim() || p2Board.label,
     currentBoardcast.inferredDecks.p1,
     currentBoardcast.inferredDecks.p2,
     srcTag,
@@ -1396,8 +2391,8 @@ function renderActiveTurn(): void {
 
   const p1Board = activeStep ? activeStep.p1 : turn.p1;
   const p2Board = activeStep ? activeStep.p2 : turn.p2;
-  const p1Name = currentBoardcast.players.p1 || turn.p1.label;
-  const p2Name = currentBoardcast.players.p2 || turn.p2.label;
+  const p1Name = currentBoardcast.players.p1.trim() || turn.p1.label;
+  const p2Name = currentBoardcast.players.p2.trim() || turn.p2.label;
   const activeName = turn.activePlayer === "p1" ? p1Name : p2Name;
 
   turnReadoutEl.textContent =
@@ -1457,7 +2452,9 @@ function selectStep(nextStepIdx: number, opts: { seekVideo: boolean; announceSte
   if (steps.length === 0) return;
   const clamped = Math.max(0, Math.min(steps.length - 1, nextStepIdx));
   activeStepIndex = clamped;
+  selectedSlot = null;
   renderActiveTurn();
+  renderSpotlightForCurrentSelection();
   const step = steps[clamped]!;
   if (opts.seekVideo) {
     seekActiveStream(step.tSec);
@@ -1577,12 +2574,15 @@ function renderEventLog(): void {
         const stepIdx = currSteps.findIndex((s) => s.eventIndex === targetEvIdx);
         if (stepIdx >= 0) {
           activeStepIndex = stepIdx;
+          selectedSlot = null;
           renderActiveTurn();
         }
       }
       seekActiveStream(ev.tSec);
       if (ev.cardId) {
-        inspectCard(ev.cardId, ev.cardName);
+        inspectCard(ev.cardId, ev.cardName, null);
+      } else if (editMode) {
+        renderSpotlightForCurrentSelection();
       }
     });
 
@@ -1611,7 +2611,8 @@ function renderInferredDeckPanel(): void {
     return;
   }
 
-  const playerName = currentBoardcast.players[activeDeckSide] || activeDeckSide.toUpperCase();
+  const playerName =
+    currentBoardcast.players[activeDeckSide].trim() || (activeDeckSide === "p1" ? "Player 1" : "Player 2");
   const deck = currentBoardcast.inferredDecks[activeDeckSide];
   deckPlayerNameEl.textContent = playerName;
   deckSummaryEl.textContent = `${deck.totalMainCopies} main · ${deck.totalSoulCopies} soul`;
@@ -1669,9 +2670,13 @@ function selectTurn(
   activeTurnIndex = clamped;
   const turn = currentBoardcast.turns[activeTurnIndex]!;
   activeStepIndex = getDefaultStepIndexForTurn(turn);
+  selectedSlot = null;
 
   renderTurnStrip();
   renderActiveTurn();
+  if (editMode) {
+    renderSpotlightForCurrentSelection();
+  }
 
   if (opts.scrollChip) {
     const activeChip = turnStripEl.querySelector<HTMLButtonElement>(".turn-chip.is-active");
@@ -1747,9 +2752,12 @@ function isValidBoardcastDoc(raw: unknown): raw is PalworldBoardcastV1 {
 }
 
 function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): void {
-  currentBoardcast = doc;
+  originalBoardcast = structuredClone(doc);
+  currentBoardcast = structuredClone(doc);
   pinnedCardId = null;
   selectedCardId = null;
+  selectedSlot = null;
+  hasUnsavedEdits = false;
   lifeOverrides.clear();
 
   matchTitleEl.textContent = doc.title || doc.id || "Palworld TCG Replay";
@@ -1759,6 +2767,7 @@ function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): v
     matchEventEl.textContent = doc.event;
     matchEventEl.hidden = false;
   } else {
+    matchEventEl.textContent = "";
     matchEventEl.hidden = true;
   }
 
@@ -1776,6 +2785,8 @@ function loadBoardcastDocument(doc: PalworldBoardcastV1, originLabel: string): v
   const initialTurn = doc.turns[activeTurnIndex];
   activeStepIndex = initialTurn ? getDefaultStepIndexForTurn(initialTurn) : -1;
 
+  syncEditorBarInputs();
+  syncEditorUiState();
   setupVideoSource(doc);
   renderTurnStrip();
   renderActiveTurn();
@@ -1868,6 +2879,42 @@ window.addEventListener("drop", (ev) => {
   }
 });
 
+editModeBtn.addEventListener("click", () => {
+  toggleEditMode();
+});
+
+exportJsonBtn.addEventListener("click", () => {
+  exportEditedBoardcast();
+});
+
+editorBarEl.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+});
+
+editTitleInput.addEventListener("input", () => {
+  updateMatchMetadata("title", editTitleInput.value);
+});
+
+editEventInput.addEventListener("input", () => {
+  updateMatchMetadata("event", editEventInput.value);
+});
+
+editP1Input.addEventListener("input", () => {
+  updateMatchMetadata("p1", editP1Input.value);
+});
+
+editP2Input.addEventListener("input", () => {
+  updateMatchMetadata("p2", editP2Input.value);
+});
+
+editorResetBtn.addEventListener("click", () => {
+  resetAllEdits();
+});
+
+editorExportBtn.addEventListener("click", () => {
+  exportEditedBoardcast();
+});
+
 flipBtn.addEventListener("click", () => {
   perspectiveFlipped = !perspectiveFlipped;
   flipBtn.setAttribute("aria-pressed", String(perspectiveFlipped));
@@ -1950,7 +2997,7 @@ for (const link of [forkP1Link, forkP2Link, openDeckLink]) {
 
 window.addEventListener("keydown", (ev) => {
   if (!currentBoardcast || currentBoardcast.turns.length === 0) return;
-  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
   const target = ev.target as HTMLElement | null;
   if (
     target &&
