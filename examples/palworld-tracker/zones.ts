@@ -55,6 +55,7 @@ export interface PalworldCatalogCardMeta {
   readonly setCode?: string | null;
   readonly rarity?: string | null;
   readonly palworldCenterUrl?: string | null;
+  readonly art?: string | null;
   readonly artUrl?: string | null;
 }
 
@@ -304,6 +305,7 @@ export function extractPalworldCatalogMeta(rawCatalog: unknown): Map<string, Pal
       setCode: typeof extra.setCode === "string" ? extra.setCode : null,
       rarity: typeof extra.rarity === "string" ? extra.rarity : null,
       palworldCenterUrl: typeof extra.palworldCenterUrl === "string" ? extra.palworldCenterUrl : null,
+      art: typeof c.art === "string" ? c.art : null,
       artUrl: typeof extra.artUrl === "string" ? extra.artUrl : null,
     });
   }

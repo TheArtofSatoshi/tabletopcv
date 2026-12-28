@@ -80,7 +80,11 @@ export async function extractPalworldVodTimeline(
     }
 
     let catalogMeta = new Map<string, PalworldCatalogCardMeta>();
-    const catalogUrl = config.catalogUrl ?? new URL(loaded.release.catalog.path, config.releaseUrl).href;
+    const resolvedReleaseBase =
+      typeof globalThis.location?.href === "string"
+        ? new URL(config.releaseUrl, globalThis.location.href)
+        : new URL(config.releaseUrl);
+    const catalogUrl = config.catalogUrl ?? new URL(loaded.release.catalog.path, resolvedReleaseBase).href;
     try {
       const resp = await fetch(catalogUrl);
       if (resp.ok) {

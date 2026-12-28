@@ -8,7 +8,7 @@
 import { createReadStream, existsSync, statSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
-import { extname, join, resolve } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -70,6 +70,10 @@ function sendFile(req, res, filePath) {
     return;
   }
   res.writeHead(200, { ...headers, "Content-Length": st.size });
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
   createReadStream(filePath).pipe(res);
 }
 
@@ -138,7 +142,7 @@ const server = http.createServer((req, res) => {
     sendFile(req, res, safeJoin(imagesDir, p.slice("/images/".length)));
     return;
   }
-  if (p === "/media" && mediaFile) {
+  if ((p === "/media" || (mediaFile && p === `/media/${encodeURIComponent(basename(mediaFile))}`)) && mediaFile) {
     sendFile(req, res, mediaFile);
     return;
   }
@@ -148,7 +152,8 @@ const server = http.createServer((req, res) => {
 
 server.listen(port, "127.0.0.1", () => {
   const base = `http://127.0.0.1:${port}/`;
-  const fileSuffix = mediaFile ? `?file=/media` : "";
+  const mediaPath = mediaFile ? `/media/${encodeURIComponent(basename(mediaFile))}` : "";
+  const fileSuffix = mediaPath ? `?file=${mediaPath}` : "";
   console.log(`Palworld TCG Tracker: ${base}${fileSuffix}`);
-  console.log(`OBS Transparent HUD:  ${base}?transparent=1${mediaFile ? "&file=/media" : ""}`);
+  console.log(`OBS Transparent HUD:  ${base}?transparent=1${mediaPath ? `&file=${mediaPath}` : ""}`);
 });

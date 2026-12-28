@@ -598,7 +598,11 @@ export async function createPalworldLiveTracker(config: PalworldLiveConfig): Pro
   }
 
   let catalogMeta = new Map<string, PalworldCatalogCardMeta>();
-  const catalogFetchUrl = config.catalogUrl ?? new URL(loaded.release.catalog.path, config.releaseUrl).href;
+  const resolvedReleaseBase =
+    typeof globalThis.location?.href === "string"
+      ? new URL(config.releaseUrl, globalThis.location.href)
+      : new URL(config.releaseUrl);
+  const catalogFetchUrl = config.catalogUrl ?? new URL(loaded.release.catalog.path, resolvedReleaseBase).href;
   try {
     const resp = await fetch(catalogFetchUrl);
     if (resp.ok) {

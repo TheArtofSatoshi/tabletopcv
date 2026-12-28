@@ -98,10 +98,11 @@ def build_palworld_pack(
     # 2. Check catalog and card images before embedding.
     _run_cli(["check-catalog", str(catalog_path), "--art", str(resolved_art)])
 
-    # 3. Build DINOv2-Small reference bank (or reuse existing vectors and refresh identity groups).
+    # 3. Build DINOv2-Small reference bank (or reuse/incrementally extend existing artV vectors).
     bank_json_path = work / "bank.json"
     bank_groups_path = bank_json_path.with_suffix(".identity-groups.json")
     reused_bank_ready = False
+    incremental_base_path: Path | None = None
     if reuse_bank and bank_json_path.is_file():
         from cardvision.bank.build import identity_groups_document
         from cardvision.bank.documents import canonical_bytes, read_json, sha256_hex, write_document
@@ -129,6 +130,21 @@ def build_palworld_pack(
             refreshed_groups = identity_groups_document(bank_doc, sha256_hex(bank_bytes), catalog_obj)
             write_document(bank_groups_path, canonical_bytes(refreshed_groups), overwrite=True)
             reused_bank_ready = True
+        elif (
+            bank_doc.get("views") == views
+            and (bank_doc.get("preprocessing") or {}).get("id") == DINOV2_224
+            and (bank_card_ids & catalog_ids)
+        ):
+            common = [entry for entry in entries if entry["cardId"] in catalog_ids]
+            base_doc = {
+                **bank_doc,
+                "locale": catalog_obj.locale,
+                "cardCount": len({entry["cardId"] for entry in common}),
+                "entryCount": len(common),
+                "entries": common,
+            }
+            incremental_base_path = work / ".base-bank.json"
+            write_document(incremental_base_path, canonical_bytes(base_doc), overwrite=True)
 
     if not reused_bank_ready:
         bank_argv = [
@@ -146,9 +162,15 @@ def build_palworld_pack(
             "--out",
             str(bank_json_path),
         ]
+        if incremental_base_path is not None:
+            bank_argv.extend(["--base", str(incremental_base_path)])
         if overwrite:
             bank_argv.append("--overwrite")
-        _run_cli(bank_argv)
+        try:
+            _run_cli(bank_argv)
+        finally:
+            if incremental_base_path is not None:
+                incremental_base_path.unlink(missing_ok=True)
 
     # Preserve an existing spatial.bin if reusing the bank and its bankSha256 still matches.
     saved_spatial_bin: bytes | None = None

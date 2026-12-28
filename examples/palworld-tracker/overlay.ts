@@ -60,6 +60,7 @@ const initialFile = params.get("file");
 
 let liveHandle: PalworldLiveHandle | null = null;
 let lastSnapshot: PalworldMatchSnapshot | null = null;
+let lastOverlaySourceSize: { width: number; height: number } | null = null;
 const recordedEvidence: FrameEvidenceV1[] = [];
 let analysisCanvas: HTMLCanvasElement | null = null;
 let analysisCtx: CanvasRenderingContext2D | null = null;
@@ -93,14 +94,22 @@ function renderSpotlight(card: PalworldCatalogCardMeta | null): void {
   spotlightIdEl.textContent = card.rarity ? `${card.id} · ${card.rarity}` : card.id;
   clearEl(spotlightBody);
 
-  // Prefer local images base if serving local card images, falling back to card.artUrl.
-  const imgSrc = card.artUrl || `${imagesBase}${encodeURIComponent(card.id)}.png`;
+  // Prefer local /images/<art> (served with CORP: cross-origin under COEP) before remote artUrl.
+  const localSrc = card.art ? `${imagesBase}${card.art.replace(/^\/+/, "")}` : null;
+  const fallbackSrc = card.artUrl && card.artUrl.startsWith("https://") ? card.artUrl : null;
+  const imgSrc = localSrc || fallbackSrc || `${imagesBase}${encodeURIComponent(card.id)}.png`;
   const img = document.createElement("img");
   img.className = "spot-card-art";
   img.alt = card.name;
   img.referrerPolicy = "no-referrer";
+  let triedFallback = false;
   img.addEventListener("error", () => {
-    img.hidden = true;
+    if (!triedFallback && fallbackSrc && img.src !== fallbackSrc) {
+      triedFallback = true;
+      img.src = fallbackSrc;
+    } else {
+      img.hidden = true;
+    }
   });
   img.src = imgSrc;
   spotlightBody.appendChild(img);
@@ -271,16 +280,23 @@ function renderSnapshot(snap: PalworldMatchSnapshot): void {
 }
 
 function drawOverlay(snap: PalworldMatchSnapshot, sourceWidth: number, sourceHeight: number): void {
-  const rect = hudCanvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-  hudCanvas.width = Math.round(rect.width);
-  hudCanvas.height = Math.round(rect.height);
+  lastOverlaySourceSize = { width: sourceWidth, height: sourceHeight };
+  const canvasRect = hudCanvas.getBoundingClientRect();
+  if (canvasRect.width <= 0 || canvasRect.height <= 0) return;
+  hudCanvas.width = Math.round(canvasRect.width);
+  hudCanvas.height = Math.round(canvasRect.height);
   const ctx = hudCanvas.getContext("2d");
   if (!ctx) return;
   ctx.clearRect(0, 0, hudCanvas.width, hudCanvas.height);
 
-  const sx = hudCanvas.width / Math.max(1, sourceWidth);
-  const sy = hudCanvas.height / Math.max(1, sourceHeight);
+  const mediaEl = !stillEl.hidden ? stillEl : !videoEl.hidden ? videoEl : null;
+  const mediaRect = mediaEl ? mediaEl.getBoundingClientRect() : canvasRect;
+  const drawW = mediaRect.width > 0 ? mediaRect.width : canvasRect.width;
+  const drawH = mediaRect.height > 0 ? mediaRect.height : canvasRect.height;
+  const ox = mediaRect.width > 0 ? mediaRect.left - canvasRect.left : 0;
+  const oy = mediaRect.height > 0 ? mediaRect.top - canvasRect.top : 0;
+  const sx = drawW / Math.max(1, sourceWidth);
+  const sy = drawH / Math.max(1, sourceHeight);
   const allTracks = [
     ...snap.p1.pals,
     ...snap.p1.structures,
@@ -296,22 +312,22 @@ function drawOverlay(snap: PalworldMatchSnapshot, sourceWidth: number, sourceHei
     ctx.lineWidth = t.orientation === "rest" ? 2 : 2.5;
     ctx.setLineDash(t.orientation === "rest" ? [5, 3] : []);
 
-    let labelX = t.box[0] * sx;
-    let labelY = t.box[1] * sy;
+    let labelX = ox + t.box[0] * sx;
+    let labelY = oy + t.box[1] * sy;
     if (t.quad) {
       const q = t.quad;
       ctx.beginPath();
-      ctx.moveTo(q[0][0] * sx, q[0][1] * sy);
-      ctx.lineTo(q[1][0] * sx, q[1][1] * sy);
-      ctx.lineTo(q[2][0] * sx, q[2][1] * sy);
-      ctx.lineTo(q[3][0] * sx, q[3][1] * sy);
+      ctx.moveTo(ox + q[0][0] * sx, oy + q[0][1] * sy);
+      ctx.lineTo(ox + q[1][0] * sx, oy + q[1][1] * sy);
+      ctx.lineTo(ox + q[2][0] * sx, oy + q[2][1] * sy);
+      ctx.lineTo(ox + q[3][0] * sx, oy + q[3][1] * sy);
       ctx.closePath();
       ctx.stroke();
-      labelX = Math.min(q[0][0], q[1][0], q[2][0], q[3][0]) * sx;
-      labelY = Math.min(q[0][1], q[1][1], q[2][1], q[3][1]) * sy;
+      labelX = ox + Math.min(q[0][0], q[1][0], q[2][0], q[3][0]) * sx;
+      labelY = oy + Math.min(q[0][1], q[1][1], q[2][1], q[3][1]) * sy;
     } else {
-      const x = t.box[0] * sx;
-      const y = t.box[1] * sy;
+      const x = ox + t.box[0] * sx;
+      const y = oy + t.box[1] * sy;
       const w = t.box[2] * sx;
       const h = t.box[3] * sy;
       ctx.strokeRect(x, y, w, h);
@@ -368,10 +384,30 @@ async function analyzeStillImage(img: HTMLImageElement): Promise<void> {
   analysisCanvas.height = img.naturalHeight;
   analysisCtx.drawImage(img, 0, 0);
   const frame = analysisCtx.getImageData(0, 0, img.naturalWidth, img.naturalHeight);
-  const res = await liveHandle.pushFrame(frame, 0);
+  // Step BoardGraph twice on a static still image so tracks promote from TENTATIVE -> VISIBLE.
+  await liveHandle.pushFrame(frame, 0);
+  const res = await liveHandle.pushFrame(frame, 0.5);
   recordedEvidence.push(res.evidence);
   renderSnapshot(res.snapshot);
   drawOverlay(res.snapshot, img.naturalWidth, img.naturalHeight);
+  window.requestAnimationFrame(() => {
+    if (lastSnapshot && lastOverlaySourceSize) {
+      drawOverlay(lastSnapshot, lastOverlaySourceSize.width, lastOverlaySourceSize.height);
+    }
+  });
+}
+
+async function isImageMediaUrl(url: string): Promise<boolean> {
+  if (/\.(png|jpe?g|webp|gif|avif)(?:[?#].*)?$/i.test(url)) return true;
+  if (/\.(mp4|webm|mov|m4v)(?:[?#].*)?$/i.test(url)) return false;
+  try {
+    const resp = await fetch(url, { method: "HEAD" });
+    const ct = resp.headers.get("content-type") ?? "";
+    if (ct.startsWith("image/")) return true;
+  } catch {
+    // fall back to video handling
+  }
+  return false;
 }
 
 function startVideoLoop(): void {
@@ -396,7 +432,7 @@ async function init(): Promise<void> {
     );
     if (initialFile) {
       stagePlaceholder.hidden = true;
-      if (/\.(png|jpe?g|webp)$/i.test(initialFile)) {
+      if (await isImageMediaUrl(initialFile)) {
         stillEl.hidden = false;
         videoEl.hidden = true;
         stillEl.onload = () => void analyzeStillImage(stillEl);
@@ -549,5 +585,17 @@ for (const [id, side, delta] of [
 
 p1NameInput.addEventListener("change", () => liveHandle?.tracker.setPlayerNames(p1NameInput.value, p2NameInput.value));
 p2NameInput.addEventListener("change", () => liveHandle?.tracker.setPlayerNames(p1NameInput.value, p2NameInput.value));
+
+if (typeof ResizeObserver === "function") {
+  const redraw = () => {
+    if (lastSnapshot && lastOverlaySourceSize) {
+      drawOverlay(lastSnapshot, lastOverlaySourceSize.width, lastOverlaySourceSize.height);
+    }
+  };
+  const ro = new ResizeObserver(redraw);
+  ro.observe(hudCanvas);
+  ro.observe(stillEl);
+  ro.observe(videoEl);
+}
 
 void init();
