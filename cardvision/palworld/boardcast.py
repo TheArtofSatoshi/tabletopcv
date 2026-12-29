@@ -55,6 +55,415 @@ DEFAULT_ZONES: dict[str, dict[str, tuple[float, float, float, float]]] = {
     },
 }
 
+# Default face-down Life-zone rectangles (10 face-down Life cards per player on Palworld TCG playmats).
+DEFAULT_LIFE_ZONES: dict[str, dict[str, tuple[float, float, float, float]]] = {
+    "vertical": {
+        "p1": (0.00, 0.50, 0.18, 0.90),
+        "p2": (0.82, 0.10, 1.00, 0.50),
+    },
+    "horizontal": {
+        "p1": (0.02, 0.02, 0.44, 0.24),
+        "p2": (0.56, 0.76, 0.98, 0.98),
+    },
+}
+
+_LIFE_MIN = 0
+_LIFE_MAX = 10
+_LIFE_DEFAULT = 10
+_LIFE_MIN_CONFIDENCE = 0.65
+_LIFE_CONFIRM_FRAMES = 2
+_LIFE_DEDUP_RADIUS = 0.025
+
+
+@dataclass
+class SideState:
+    """Serialized board state for one player side on a Boardcast turn or step."""
+
+    label: str
+    life: int = _LIFE_DEFAULT
+    deck_remaining: int = 50
+    pals: list[dict[str, Any]] | None = None
+    structures: list[dict[str, Any]] | None = None
+    gears: list[dict[str, Any]] | None = None
+    souls: dict[str, int] | None = None
+    graveyard_top: str | None = None
+    graveyard_seen: list[str] | None = None
+    total_power: int = 0
+    standing_strike: int = 0
+
+    def __post_init__(self) -> None:
+        self.life = _clamp_life(self.life)
+        if self.pals is None:
+            self.pals = []
+        if self.structures is None:
+            self.structures = []
+        if self.gears is None:
+            self.gears = []
+        if self.souls is None:
+            self.souls = {"total": 0, "standing": 0, "rested": 0}
+        if self.graveyard_seen is None:
+            self.graveyard_seen = []
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "life": _clamp_life(self.life),
+            "deckRemaining": int(self.deck_remaining),
+            "pals": list(self.pals or []),
+            "structures": list(self.structures or []),
+            "gears": list(self.gears or []),
+            "souls": dict(self.souls or {"total": 0, "standing": 0, "rested": 0}),
+            "graveyardTop": self.graveyard_top,
+            "graveyardSeen": list(self.graveyard_seen or []),
+            "totalPower": int(self.total_power),
+            "standingStrike": int(self.standing_strike),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SideState:
+        return cls(
+            label=str(data.get("label", "")),
+            life=_clamp_life(data.get("life", _LIFE_DEFAULT)),
+            deck_remaining=int(data.get("deckRemaining", 50)),
+            pals=list(data.get("pals") or []),
+            structures=list(data.get("structures") or []),
+            gears=list(data.get("gears") or []),
+            souls=dict(data.get("souls") or {"total": 0, "standing": 0, "rested": 0}),
+            graveyard_top=data.get("graveyardTop"),
+            graveyard_seen=list(data.get("graveyardSeen") or []),
+            total_power=int(data.get("totalPower", 0)),
+            standing_strike=int(data.get("standingStrike", 0)),
+        )
+
+
+def _clamp_life(value: Any, *, default: int = _LIFE_DEFAULT) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        iv = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(_LIFE_MIN, min(_LIFE_MAX, iv))
+
+
+def _parse_timestamp_sec(raw: Any) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid life keyframe timestamp: {raw!r}")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("empty life keyframe timestamp")
+        if ":" in text:
+            parts = text.split(":")
+            if len(parts) not in (2, 3):
+                raise ValueError(f"invalid mm:ss life keyframe timestamp: {raw!r}")
+            nums = [float(p.strip()) for p in parts]
+            if any(not math.isfinite(x) or x < 0 for x in nums):
+                raise ValueError(f"invalid life keyframe timestamp: {raw!r}")
+            val = nums[0] * 60.0 + nums[1] if len(nums) == 2 else nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        else:
+            val = float(text)
+    else:
+        raise ValueError(f"invalid life keyframe timestamp: {raw!r}")
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"life keyframe timestamp must be finite and >= 0, got {raw!r}")
+    return round(val, 3)
+
+
+def _parse_life_int(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"life value must be an integer 0..10, got {raw!r}")
+    if isinstance(raw, int):
+        iv = raw
+    elif isinstance(raw, float) and raw.is_integer():
+        iv = int(raw)
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            iv = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"life value must be an integer 0..10, got {raw!r}") from exc
+    else:
+        raise ValueError(f"life value must be an integer 0..10, got {raw!r}")
+    if iv < _LIFE_MIN or iv > _LIFE_MAX:
+        raise ValueError(f"life value must be in 0..10, got {iv}")
+    return iv
+
+
+def parse_life_keyframes(
+    spec: str | Path | dict[str, Any] | list[dict[str, Any]] | None,
+) -> dict[str, list[tuple[float, int]]]:
+    """Parse optional Life keyframes from CLI syntax (``p1:180=8,p2:240=6``), JSON file, or dict/list.
+
+    Returns ``{"p1": [(t_sec, life), ...], "p2": [(t_sec, life), ...]}`` sorted by ascending
+    timestamp with duplicate timestamps resolved to the latest specified value.
+    """
+    raw_by_side: dict[str, dict[float, int]] = {"p1": {}, "p2": {}}
+    if spec is None:
+        return {"p1": [], "p2": []}
+
+    def _add(side_raw: Any, t_raw: Any, life_raw: Any) -> None:
+        side = str(side_raw).strip().lower()
+        if side not in ("p1", "p2"):
+            raise ValueError(f"life keyframe side must be 'p1' or 'p2', got {side_raw!r}")
+        t_sec = _parse_timestamp_sec(t_raw)
+        life_val = _parse_life_int(life_raw)
+        raw_by_side[side][t_sec] = life_val
+
+    data: Any = spec
+    if isinstance(spec, Path):
+        data = json.loads(spec.read_text(encoding="utf-8"))
+    elif isinstance(spec, str):
+        text = spec.strip()
+        if not text:
+            return {"p1": [], "p2": []}
+        if text.startswith("{") or text.startswith("["):
+            data = json.loads(text)
+        else:
+            candidate_path = Path(text)
+            if candidate_path.is_file():
+                data = json.loads(candidate_path.read_text(encoding="utf-8"))
+            elif text.lower().endswith(".json") and "=" not in text:
+                raise FileNotFoundError(f"life keyframes JSON file not found: {text}")
+            else:
+                tokens = [tok.strip() for tok in text.replace(";", ",").split(",") if tok.strip()]
+                for tok in tokens:
+                    if "=" not in tok or ":" not in tok:
+                        raise ValueError(
+                            f"invalid life keyframe token {tok!r}; expected 'p1:<sec>=<0..10>' (e.g. 'p1:180=8')"
+                        )
+                    lhs, rhs = tok.split("=", 1)
+                    side_part, time_part = lhs.split(":", 1)
+                    _add(side_part, time_part, rhs)
+                data = None
+
+    if isinstance(data, dict):
+        for side_key, entries in data.items():
+            side = str(side_key).strip().lower()
+            if side not in ("p1", "p2"):
+                raise ValueError(f"life keyframes object key must be 'p1' or 'p2', got {side_key!r}")
+            if isinstance(entries, dict):
+                for t_key, life_val in entries.items():
+                    _add(side, t_key, life_val)
+            elif isinstance(entries, (list, tuple)):
+                for item in entries:
+                    if isinstance(item, dict):
+                        t_raw = item["t"] if "t" in item else item.get("tSec")
+                        life_raw = item["life"] if "life" in item else item.get("value")
+                        _add(side, t_raw, life_raw)
+                    elif isinstance(item, (list, tuple)) and len(item) == 2:
+                        _add(side, item[0], item[1])
+                    else:
+                        raise ValueError(f"invalid life keyframe entry for {side}: {item!r}")
+            else:
+                raise ValueError(f"invalid life keyframes container for {side}: {entries!r}")
+    elif isinstance(data, (list, tuple)):
+        for item in data:
+            if not isinstance(item, dict):
+                raise ValueError(f"invalid life keyframe entry: {item!r}")
+            t_raw = item["t"] if "t" in item else item.get("tSec")
+            life_raw = item["life"] if "life" in item else item.get("value")
+            _add(item.get("side"), t_raw, life_raw)
+    elif data is not None:
+        raise ValueError(f"unsupported life_overrides type: {type(data).__name__}")
+
+    return {
+        side: sorted(entries.items(), key=lambda kv: kv[0])
+        for side, entries in raw_by_side.items()
+    }
+
+
+def _explicit_frame_life(rec: dict[str, Any], side: str) -> int | None:
+    """Return an explicit ``0..10`` Life annotation on ``rec`` for ``side``, or ``None``."""
+    life_field = rec.get("life")
+    if isinstance(life_field, dict) and side in life_field and life_field[side] is not None:
+        raw = life_field[side]
+        if not isinstance(raw, bool):
+            try:
+                return _clamp_life(int(raw))
+            except (TypeError, ValueError):
+                return None
+    alt_key = f"{side}Life"
+    if alt_key in rec and rec[alt_key] is not None:
+        raw = rec[alt_key]
+        if not isinstance(raw, bool):
+            try:
+                return _clamp_life(int(raw))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def estimate_life_from_frame(
+    rec: dict[str, Any],
+    side: str,
+    *,
+    split: str = "vertical",
+    life_zones: dict[str, tuple[float, float, float, float]] | None = None,
+    min_confidence: float = _LIFE_MIN_CONFIDENCE,
+) -> int | None:
+    """Conservatively estimate a player's remaining Life (``0..10``) from a single frame record.
+
+    Priority:
+    1. Explicit ``rec["life"][side]`` or ``rec["p1Life"]``/``rec["p2Life"]`` annotation (``0..10``).
+    2. High-confidence face-down (``class == "back"`` / ``cls == 1``) card detections cleanly
+       positioned inside ``side``'s Life zone, deduplicated by proximity.
+
+    Returns ``None`` when no explicit annotation is present and no high-confidence face-down Life
+    cards are visible — NEVER returning ``0`` from missing/occluded detections.
+    """
+    side_key = side.strip().lower()
+    if side_key not in ("p1", "p2"):
+        raise ValueError(f"side must be 'p1' or 'p2', got {side!r}")
+
+    explicit = _explicit_frame_life(rec, side_key)
+    if explicit is not None:
+        return explicit
+
+    zones = life_zones if life_zones is not None else DEFAULT_LIFE_ZONES.get(split, DEFAULT_LIFE_ZONES["vertical"])
+    rect = zones.get(side_key)
+    if rect is None:
+        return None
+
+    fw = float(rec.get("analysisW") or rec.get("frameW") or 1280)
+    fh = float(rec.get("analysisH") or rec.get("frameH") or 720)
+    centers: list[tuple[float, float]] = []
+
+    raw_boxes = rec.get("boxes") or []
+    found_back_in_boxes = False
+    for b in raw_boxes:
+        if not isinstance(b, dict):
+            continue
+        is_back = b.get("class") == "back" or b.get("cls") == 1
+        if not is_back:
+            continue
+        found_back_in_boxes = True
+        conf_raw = b.get("confidence") if b.get("confidence") is not None else b.get("score")
+        if conf_raw is not None:
+            try:
+                if float(conf_raw) < min_confidence:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        box = b.get("box")
+        if not box or len(box) < 4:
+            continue
+        nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
+        ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
+        if _point_in_box(nx, ny, rect):
+            centers.append((nx, ny))
+
+    if not found_back_in_boxes:
+        bg = rec.get("boardGraph") or {}
+        for tr in bg.get("tracks") or []:
+            if not isinstance(tr, dict):
+                continue
+            if tr.get("state") not in ("VISIBLE", "OCCLUDED_BY", "MOVING"):
+                continue
+            if tr.get("cls") != 1 and tr.get("class") != "back":
+                continue
+            conf_raw = tr.get("rawConfidence") if tr.get("rawConfidence") is not None else tr.get("confidence")
+            if conf_raw is not None:
+                try:
+                    if float(conf_raw) < min_confidence:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            box = tr.get("box")
+            if not box or len(box) < 4:
+                continue
+            nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
+            ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
+            if _point_in_box(nx, ny, rect):
+                centers.append((nx, ny))
+
+    if not centers:
+        return None
+
+    # Deduplicate overlapping detections deterministically.
+    centers.sort()
+    deduped: list[tuple[float, float]] = []
+    for nx, ny in centers:
+        if all(math.hypot(nx - ox, ny - oy) > _LIFE_DEDUP_RADIUS for ox, oy in deduped):
+            deduped.append((nx, ny))
+
+    return min(_LIFE_MAX, len(deduped)) if deduped else None
+
+
+def _resolve_frame_life_series(
+    records: list[dict[str, Any]],
+    frame_times: list[float],
+    split: str,
+    life_keyframes: dict[str, list[tuple[float, int]]],
+    *,
+    detect_life_zone: bool = True,
+    confirm_frames: int = _LIFE_CONFIRM_FRAMES,
+    min_confidence: float = _LIFE_MIN_CONFIDENCE,
+) -> tuple[list[dict[str, int | None]], dict[str, bool]]:
+    """Compute strictly monotonic non-increasing (``10 -> 0``) per-frame Life series per side.
+
+    Returns ``(per_frame_life, authoritative_by_side)``. When neither keyframes nor explicit frame
+    annotations nor corroborated multi-card face-down Life-zone detections exist for a side,
+    returns ``None`` entries and ``authoritative_by_side[side] = False``.
+    """
+    n = len(records)
+    per_frame: list[dict[str, int | None]] = [{"p1": None, "p2": None} for _ in range(n)]
+    authoritative: dict[str, bool] = {"p1": False, "p2": False}
+    required_confirm = max(1, int(confirm_frames))
+
+    for side in ("p1", "p2"):
+        kfs = life_keyframes.get(side) or []
+        if kfs:
+            authoritative[side] = True
+            running = _LIFE_DEFAULT
+            kf_idx = 0
+            for i in range(n):
+                t_sec = frame_times[i]
+                while kf_idx < len(kfs) and kfs[kf_idx][0] <= t_sec + 1e-9:
+                    running = min(running, kfs[kf_idx][1])
+                    kf_idx += 1
+                per_frame[i][side] = running
+            continue
+
+        if not detect_life_zone:
+            continue
+
+        explicit_obs = [_explicit_frame_life(rec, side) for rec in records]
+        if any(v is not None for v in explicit_obs):
+            authoritative[side] = True
+            running = _LIFE_DEFAULT
+            for i, obs in enumerate(explicit_obs):
+                if obs is not None:
+                    running = min(running, obs)
+                per_frame[i][side] = running
+            continue
+
+        visual_obs = [
+            estimate_life_from_frame(rec, side, split=split, min_confidence=min_confidence)
+            for rec in records
+        ]
+        valid_visual = [v for v in visual_obs if v is not None]
+        # Conservative visibility baseline: require >= 2 corroborated frames AND at least 2 distinct
+        # face-down cards seen together so a stray deck/pile card never invents spurious Life drops.
+        if len(valid_visual) < required_confirm or max(valid_visual) < 2:
+            continue
+
+        authoritative[side] = True
+        running = _LIFE_DEFAULT
+        for i in range(n):
+            obs = visual_obs[i]
+            if obs is not None and obs < running:
+                window_start = i - required_confirm + 1
+                if window_start >= 0:
+                    window = visual_obs[window_start : i + 1]
+                    if all(w is not None and w < running for w in window):
+                        confirmed = max(int(w) for w in window if w is not None)
+                        running = min(running, confirmed)
+            per_frame[i][side] = running
+
+    return per_frame, authoritative
+
 
 def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
@@ -676,7 +1085,7 @@ def _side_to_fork_compact(
     deck_pairs = [[e["cardId"], int(e["count"])] for e in inferred_deck["main"][:30]]
     out: dict[str, Any] = {
         "name": side_board["label"][:32],
-        "life": int(side_board.get("life", 10)),
+        "life": max(1, min(_LIFE_MAX, int(side_board.get("life", _LIFE_DEFAULT)))),
         "pals": pals,
         "structs": structs,
         "souls": [standing, rested],
@@ -845,11 +1254,14 @@ def build_boardcast_from_records(
     canonical_ids: bool = True,
     auto_prior: bool = True,
     auto_graveyard: bool = True,
+    life_overrides: str | Path | dict[str, Any] | list[dict[str, Any]] | None = None,
+    detect_life_zone: bool = True,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> dict[str, Any]:
     """Convert ``tabletopcv infer --board-graph`` frame records into ``PalworldBoardcastV1``."""
     if split not in ("auto", "vertical", "horizontal"):
         raise ValueError(f"split must be 'auto', 'vertical', or 'horizontal', got {split!r}")
+    parsed_life_keyframes = parse_life_keyframes(life_overrides)
     resolved_split = detect_table_split(records) if split == "auto" else split
     effective_grace = leave_grace_frames if (len(records) >= 4 and leave_grace_frames > 0) else 0
     priors = _infer_side_priors(records, catalog, resolved_split, canonical_ids=canonical_ids)
@@ -988,6 +1400,13 @@ def build_boardcast_from_records(
         raw_frames.append(entries)
 
     stabilized_frames = _stabilize_frame_entries(raw_frames, effective_grace)
+    per_frame_life, authoritative_life = _resolve_frame_life_series(
+        records,
+        frame_times,
+        resolved_split,
+        parsed_life_keyframes,
+        detect_life_zone=detect_life_zone,
+    )
 
     prev_tracks: dict[str, dict[str, Any]] = {}
     prev_souls: dict[str, tuple[int, int, int]] = {"p1": (0, 0, 0), "p2": (0, 0, 0)}
@@ -1188,6 +1607,7 @@ def build_boardcast_from_records(
                 "p2": p2_board,
                 "events": frame_events,
                 "stoodBySide": dict(stood_by_side),
+                "detectedLife": per_frame_life[rec_idx],
             }
         )
 
@@ -1235,6 +1655,11 @@ def build_boardcast_from_records(
             has_non_soul_ev = any(ev["kind"] != "soul_economy_changed" for ev, _ in raw_events_with_frame)
 
             for ev_idx, (ev, fs) in enumerate(raw_events_with_frame):
+                det_life = fs.get("detectedLife") or {}
+                for lside in ("p1", "p2"):
+                    if authoritative_life[lside] and det_life.get(lside) is not None:
+                        life[lside] = min(life[lside], int(det_life[lside]))
+
                 targets: list[dict[str, Any]] = []
                 sub_effects: list[str] = []
                 if ev.get("effectText"):
@@ -1294,17 +1719,18 @@ def build_boardcast_from_records(
                 is_assigned = any(t["kind"] == "assign" for t in targets)
                 has_ko = any(t["kind"] == "ko" for t in targets)
                 if ev.get("note") == "attack_or_rest" and cid and not is_assigned and not has_ko:
-                    strike_key = (turn_num, cid)
-                    if strike_key not in struck_in_turn:
-                        struck_in_turn.add(strike_key)
-                        opp = "p2" if side == "p1" else "p1"
-                        meta = _card_meta_dict(catalog, cid)
-                        dmg = min(max(1, int(meta.get("strike") or 1)), 3)
-                        old_life = life[opp]
-                        new_life = max(1, old_life - dmg)
-                        life[opp] = new_life
-                        if new_life < old_life:
-                            sub_effects.append(f"Estimated direct strike (Life {old_life} → {new_life})")
+                    opp = "p2" if side == "p1" else "p1"
+                    if not authoritative_life[opp]:
+                        strike_key = (turn_num, cid)
+                        if strike_key not in struck_in_turn:
+                            struck_in_turn.add(strike_key)
+                            meta = _card_meta_dict(catalog, cid)
+                            dmg = min(max(1, int(meta.get("strike") or 1)), 3)
+                            old_life = life[opp]
+                            new_life = max(1, old_life - dmg)
+                            life[opp] = new_life
+                            if new_life < old_life:
+                                sub_effects.append(f"Estimated direct strike (Life {old_life} → {new_life})")
 
                 enriched = {
                     **ev,
@@ -1323,13 +1749,20 @@ def build_boardcast_from_records(
                         (
                             ev_idx,
                             enriched,
-                            {**fs["p1"], "life": life["p1"]},
-                            {**fs["p2"], "life": life["p2"]},
+                            {**fs["p1"], "life": _clamp_life(life["p1"])},
+                            {**fs["p2"], "life": _clamp_life(life["p2"])},
                         )
                     )
 
-            turn_p1 = {**best["p1"], "life": life["p1"]}
-            turn_p2 = {**best["p2"], "life": life["p2"]}
+            # Advance authoritative Life across all frames in the turn window (including quiet frames).
+            for fs in seg:
+                det_life = fs.get("detectedLife") or {}
+                for lside in ("p1", "p2"):
+                    if authoritative_life[lside] and det_life.get(lside) is not None:
+                        life[lside] = min(life[lside], int(det_life[lside]))
+
+            turn_p1 = {**best["p1"], "life": _clamp_life(life["p1"])}
+            turn_p2 = {**best["p2"], "life": _clamp_life(life["p2"])}
             turn_p1_compact = _compact_step_side(turn_p1)
             turn_p2_compact = _compact_step_side(turn_p2)
 
@@ -1523,6 +1956,8 @@ def generate_boardcast_from_jsonl(
     leave_grace_frames: int = 2,
     canonical_ids: bool = True,
     auto_prior: bool = True,
+    life_overrides: str | Path | dict[str, Any] | list[dict[str, Any]] | None = None,
+    detect_life_zone: bool = True,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> BoardcastBuildSummary:
     """Build and write a ``PalworldBoardcastV1`` JSON file from ``tabletopcv infer --board-graph`` JSONL."""
@@ -1551,6 +1986,8 @@ def generate_boardcast_from_jsonl(
         leave_grace_frames=leave_grace_frames,
         canonical_ids=canonical_ids,
         auto_prior=auto_prior,
+        life_overrides=life_overrides,
+        detect_life_zone=detect_life_zone,
         homepage=homepage,
     )
     out_resolved = out_path.resolve()

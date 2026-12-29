@@ -85,11 +85,26 @@ const editModeBtn = byId<HTMLButtonElement>("edit-mode-btn");
 const exportJsonBtn = byId<HTMLButtonElement>("export-json-btn");
 const flipBtn = byId<HTMLButtonElement>("flip-btn");
 const flipBtnLabel = byId<HTMLElement>("flip-btn-label");
+const obsOverlayBtn = byId<HTMLButtonElement>("obs-overlay-btn");
+const obsOverlayBar = byId<HTMLElement>("obs-overlay-bar");
+const obsUrlInput = byId<HTMLInputElement>("obs-url-input");
+const obsLayoutSelect = byId<HTMLSelectElement>("obs-layout-select");
+const obsCopyUrlBtn = byId<HTMLButtonElement>("obs-copy-url-btn");
+const obsPushNowBtn = byId<HTMLButtonElement>("obs-push-now-btn");
+const obsOpenLink = byId<HTMLAnchorElement>("obs-open-link");
 const editorBarEl = byId<HTMLFormElement>("editor-bar");
 const editTitleInput = byId<HTMLInputElement>("edit-title");
 const editEventInput = byId<HTMLInputElement>("edit-event");
 const editP1Input = byId<HTMLInputElement>("edit-p1");
 const editP2Input = byId<HTMLInputElement>("edit-p2");
+const editLifeScopeLabelEl = byId<HTMLElement>("edit-life-scope-label");
+const editP1LifeDecBtn = byId<HTMLButtonElement>("edit-p1-life-dec");
+const editP1LifeValEl = byId<HTMLElement>("edit-p1-life-val");
+const editP1LifeIncBtn = byId<HTMLButtonElement>("edit-p1-life-inc");
+const editP2LifeDecBtn = byId<HTMLButtonElement>("edit-p2-life-dec");
+const editP2LifeValEl = byId<HTMLElement>("edit-p2-life-val");
+const editP2LifeIncBtn = byId<HTMLButtonElement>("edit-p2-life-inc");
+const editLifeCarryCheckbox = byId<HTMLInputElement>("edit-life-carry");
 const editorDirtyStatusEl = byId<HTMLElement>("editor-dirty-status");
 const editorResetBtn = byId<HTMLButtonElement>("editor-reset-btn");
 const editorExportBtn = byId<HTMLButtonElement>("editor-export-btn");
@@ -173,8 +188,13 @@ let editMode = false;
 let hasUnsavedEdits = false;
 let selectedSlot: SelectedCardSlot | null = null;
 
-// Live pre-fork Life overrides keyed by turnNumber -> { p1, p2 }
-const lifeOverrides = new Map<number, { p1: number; p2: number }>();
+// Explicit user Life override markers so "Apply Life to remaining turns" stops cleanly
+// at any later turn/step the user explicitly dialed in.
+const explicitTurnLifeOverrides = new Map<number, { p1?: number; p2?: number }>();
+const explicitStepLifeOverrides = new Map<string, { p1?: number; p2?: number }>();
+const OBS_CHANNEL_NAME = "tabletopcv-obs-overlay";
+const obsChannel: BroadcastChannel | null =
+  typeof BroadcastChannel === "function" ? new BroadcastChannel(OBS_CHANNEL_NAME) : null;
 let currentForkCodes: { forkP1Code: string; forkP2Code: string; forkP1Url: string; forkP2Url: string } | null = null;
 
 // Stream sync state
@@ -791,16 +811,15 @@ function buildSrcTagForTurn(doc: PalworldBoardcastV1, turn: BoardcastTurn): stri
 function rebuildTurnWithForks(doc: PalworldBoardcastV1, turn: BoardcastTurn): BoardcastTurn {
   const p1Label = doc.players.p1.trim() || turn.p1.label || "Player 1";
   const p2Label = doc.players.p2.trim() || turn.p2.label || "Player 2";
-  const ov = lifeOverrides.get(turn.turnNumber);
   const nextP1 = recomputeSideBoardStats({
     ...turn.p1,
     label: p1Label,
-    life: ov ? ov.p1 : turn.p1.life,
+    life: clampReplayLife(turn.p1.life),
   });
   const nextP2 = recomputeSideBoardStats({
     ...turn.p2,
     label: p2Label,
-    life: ov ? ov.p2 : turn.p2.life,
+    life: clampReplayLife(turn.p2.life),
   });
   const forks = buildTurnForkCodes(
     {
@@ -1148,6 +1167,7 @@ function updateActiveStepAnnotation(field: "headline" | "casterNote", value: str
   };
   markDirty();
   renderEventLog();
+  publishObsState();
 }
 
 function updateMatchMetadata(field: "title" | "event" | "p1" | "p2", value: string): void {
@@ -1222,16 +1242,15 @@ function buildExportableBoardcast(): PalworldBoardcastV1 | null {
   };
 
   const exportedTurns: BoardcastTurn[] = currentBoardcast.turns.map((turn) => {
-    const ov = lifeOverrides.get(turn.turnNumber);
     const nextP1 = recomputeSideBoardStats({
       ...turn.p1,
       label: p1Label,
-      life: ov ? ov.p1 : turn.p1.life,
+      life: clampReplayLife(turn.p1.life),
     });
     const nextP2 = recomputeSideBoardStats({
       ...turn.p2,
       label: p2Label,
-      life: ov ? ov.p2 : turn.p2.life,
+      life: clampReplayLife(turn.p2.life),
     });
     const nextSteps = turn.steps?.map((s): EditableBoardcastStep => {
       const stepNote = (s as EditableBoardcastStep).casterNote?.trim();
@@ -1243,12 +1262,12 @@ function buildExportableBoardcast(): PalworldBoardcastV1 | null {
         p1: recomputeSideBoardStats({
           ...resolvedP1,
           label: p1Label,
-          life: ov ? ov.p1 : resolvedP1.life,
+          life: clampReplayLife(resolvedP1.life),
         }),
         p2: recomputeSideBoardStats({
           ...resolvedP2,
           label: p2Label,
-          life: ov ? ov.p2 : resolvedP2.life,
+          life: clampReplayLife(resolvedP2.life),
         }),
         ...(stepNote ? { casterNote: stepNote } : {}),
       };
@@ -1314,7 +1333,8 @@ function exportEditedBoardcast(): void {
 function resetAllEdits(): void {
   if (!originalBoardcast) return;
   currentBoardcast = structuredClone(originalBoardcast);
-  lifeOverrides.clear();
+  explicitTurnLifeOverrides.clear();
+  explicitStepLifeOverrides.clear();
   hasUnsavedEdits = false;
   selectedSlot = null;
   pinnedCardId = null;
@@ -1631,6 +1651,7 @@ function renderSpotlight(
       spotlightBody.appendChild(hint);
     }
   }
+  publishObsState(meta);
 }
 
 function renderSpotlightForCurrentSelection(restoreFocusId?: string): void {
@@ -1941,21 +1962,251 @@ function renderPlayCallout(
   }
 }
 
-// --- Digital Mirror Board Rendering ---
+// --- Digital Mirror Board Rendering & Life Controls ---
 
-function getEffectiveLife(turn: BoardcastTurn, side: PalworldPlayerSide, board: BoardcastSideBoard): number {
-  const ov = lifeOverrides.get(turn.turnNumber);
-  if (ov) return ov[side];
-  return board.life;
+function clampReplayLife(raw: number | undefined): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 10;
+  return Math.max(0, Math.min(10, Math.trunc(raw)));
+}
+
+function stepLifeOverrideKey(turnNumber: number, stepIndex: number): string {
+  return `${turnNumber}:${stepIndex}`;
+}
+
+function getEffectiveLife(_turn: BoardcastTurn, _side: PalworldPlayerSide, board: BoardcastSideBoard): number {
+  return clampReplayLife(board.life);
+}
+
+function syncEditorLifeControls(
+  turn: BoardcastTurn | null,
+  p1Board: BoardcastSideBoard | null,
+  p2Board: BoardcastSideBoard | null,
+): void {
+  const hasTurn = Boolean(turn && p1Board && p2Board);
+  const p1Life = p1Board ? clampReplayLife(p1Board.life) : 10;
+  const p2Life = p2Board ? clampReplayLife(p2Board.life) : 10;
+  editP1LifeValEl.textContent = hasTurn ? String(p1Life) : "—";
+  editP2LifeValEl.textContent = hasTurn ? String(p2Life) : "—";
+  editP1LifeDecBtn.disabled = !hasTurn || p1Life <= 0;
+  editP1LifeIncBtn.disabled = !hasTurn || p1Life >= 10;
+  editP2LifeDecBtn.disabled = !hasTurn || p2Life <= 0;
+  editP2LifeIncBtn.disabled = !hasTurn || p2Life >= 10;
+  if (turn) {
+    const steps = getTurnSteps(turn);
+    const hasStep = activeStepIndex >= 0 && activeStepIndex < steps.length;
+    editLifeScopeLabelEl.textContent = hasStep
+      ? `T${turn.turnNumber} · Play ${activeStepIndex + 1} Life (0–10)`
+      : `Turn ${turn.turnNumber} Life (0–10)`;
+  } else {
+    editLifeScopeLabelEl.textContent = "Turn Life (0–10)";
+  }
 }
 
 function adjustTurnLife(turn: BoardcastTurn, side: PalworldPlayerSide, delta: number): void {
-  const curr = lifeOverrides.get(turn.turnNumber) ?? { p1: turn.p1.life, p2: turn.p2.life };
-  const nextVal = Math.max(1, Math.min(10, curr[side] + delta));
-  if (nextVal === curr[side]) return;
-  lifeOverrides.set(turn.turnNumber, { ...curr, [side]: nextVal });
+  if (!currentBoardcast) return;
+  const turnIdx = currentBoardcast.turns.findIndex((t) => t.turnNumber === turn.turnNumber);
+  if (turnIdx < 0) return;
+
+  const hasExplicitSteps = Boolean(turn.steps && turn.steps.length > 0);
+  const editingStep =
+    turnIdx === activeTurnIndex && hasExplicitSteps && activeStepIndex >= 0 && activeStepIndex < (turn.steps?.length ?? 0);
+  const activeStep = editingStep && turn.steps ? turn.steps[activeStepIndex]! : null;
+  const baseBoard = activeStep ? resolveStepSideBoard(turn[side], activeStep[side]) : turn[side];
+  const currVal = clampReplayLife(baseBoard.life);
+  const nextVal = clampReplayLife(currVal + delta);
+  if (nextVal === currVal) return;
+
+  const carryForward = editLifeCarryCheckbox.checked;
+
+  // Record explicit user override on this turn (and step if stepping inside a turn).
+  const prevTurnOv = explicitTurnLifeOverrides.get(turn.turnNumber) ?? {};
+  explicitTurnLifeOverrides.set(turn.turnNumber, { ...prevTurnOv, [side]: nextVal });
+  if (editingStep) {
+    const sk = stepLifeOverrideKey(turn.turnNumber, activeStepIndex);
+    const prevStepOv = explicitStepLifeOverrides.get(sk) ?? {};
+    explicitStepLifeOverrides.set(sk, { ...prevStepOv, [side]: nextVal });
+  }
+
+  const updateStepsLife = (
+    targetTurn: BoardcastTurn,
+    fromStepIdx: number,
+    value: number,
+  ): readonly BoardcastStep[] | undefined => {
+    if (!targetTurn.steps || targetTurn.steps.length === 0) return targetTurn.steps;
+    let stopped = false;
+    return targetTurn.steps.map((s, idx) => {
+      if (idx < fromStepIdx || stopped) return s;
+      if (idx > fromStepIdx) {
+        const laterStepOv = explicitStepLifeOverrides.get(stepLifeOverrideKey(targetTurn.turnNumber, idx));
+        if (laterStepOv && laterStepOv[side] !== undefined) {
+          stopped = true;
+          return s;
+        }
+      }
+      const resolved = resolveStepSideBoard(targetTurn[side], s[side]);
+      return {
+        ...s,
+        [side]: { ...resolved, life: value },
+      };
+    });
+  };
+
+  let stoppedCarry = false;
+  const nextTurns = currentBoardcast.turns.map((t, idx) => {
+    if (idx < turnIdx) return t;
+    if (idx === turnIdx) {
+      if (editingStep) {
+        const nextSteps = updateStepsLife(t, activeStepIndex, nextVal);
+        const hasLaterStepOv = Boolean(
+          t.steps?.some((_, sIdx) => {
+            if (sIdx <= activeStepIndex) return false;
+            const ov = explicitStepLifeOverrides.get(stepLifeOverrideKey(t.turnNumber, sIdx));
+            return ov !== undefined && ov[side] !== undefined;
+          }),
+        );
+        const updatedTurn: BoardcastTurn = {
+          ...t,
+          [side]: hasLaterStepOv ? t[side] : { ...t[side], life: nextVal },
+          ...(nextSteps ? { steps: nextSteps } : {}),
+        };
+        if (hasLaterStepOv) {
+          stoppedCarry = true;
+        }
+        return rebuildTurnWithForks(currentBoardcast!, updatedTurn);
+      }
+      const nextSteps = updateStepsLife(t, 0, nextVal);
+      const updatedTurn: BoardcastTurn = {
+        ...t,
+        [side]: { ...t[side], life: nextVal },
+        ...(nextSteps ? { steps: nextSteps } : {}),
+      };
+      return rebuildTurnWithForks(currentBoardcast!, updatedTurn);
+    }
+
+    if (!carryForward || stoppedCarry) return t;
+    const laterTurnOv = explicitTurnLifeOverrides.get(t.turnNumber);
+    if (laterTurnOv && laterTurnOv[side] !== undefined) {
+      stoppedCarry = true;
+      return t;
+    }
+    const nextSteps = updateStepsLife(t, 0, nextVal);
+    const updatedTurn: BoardcastTurn = {
+      ...t,
+      [side]: { ...t[side], life: nextVal },
+      ...(nextSteps ? { steps: nextSteps } : {}),
+    };
+    return rebuildTurnWithForks(currentBoardcast!, updatedTurn);
+  });
+
+  currentBoardcast = {
+    ...currentBoardcast,
+    turns: nextTurns,
+  };
   markDirty();
   renderActiveTurn();
+  announce(`${side.toUpperCase()} Life set to ${nextVal}${carryForward ? " (carried forward)" : ""}`);
+}
+
+function buildObsOverlayUrl(preview = false): string {
+  const layout = obsLayoutSelect.value || "corner";
+  const base =
+    window.location.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://127.0.0.1:8766";
+  const url = new URL("/obs", base);
+  if (layout !== "corner") url.searchParams.set("layout", layout);
+  if (preview) url.searchParams.set("bg", "dark");
+  return url.toString();
+}
+
+function syncObsOverlayUrls(): void {
+  obsUrlInput.value = buildObsOverlayUrl(false);
+  obsOpenLink.href = buildObsOverlayUrl(true);
+}
+
+function publishObsState(spotlightCard?: PalworldCatalogCardMeta | null): void {
+  if (!currentBoardcast || currentBoardcast.turns.length === 0) return;
+  const turn = currentBoardcast.turns[activeTurnIndex];
+  if (!turn) return;
+  const steps = getTurnSteps(turn);
+  const activeStep = activeStepIndex >= 0 && activeStepIndex < steps.length ? steps[activeStepIndex]! : null;
+  const p1Board = resolveStepSideBoard(turn.p1, activeStep?.p1);
+  const p2Board = resolveStepSideBoard(turn.p2, activeStep?.p2);
+  const p1Name = currentBoardcast.players.p1.trim() || p1Board.label || "Player 1";
+  const p2Name = currentBoardcast.players.p2.trim() || p2Board.label || "Player 2";
+  const spotId = spotlightCard?.id ?? pinnedCardId ?? selectedCardId ?? activeStep?.actingCardId ?? null;
+  const spotMeta = spotlightCard ?? (spotId ? resolveCardMeta(spotId) : null);
+
+  const payload = {
+    source: "boardcast",
+    updatedAt: Date.now(),
+    title: currentBoardcast.title || currentBoardcast.id,
+    turnNumber: turn.turnNumber,
+    activePlayer: turn.activePlayer,
+    timeOfDay: turn.timeOfDay,
+    headline: activeStep?.headline ?? `Turn ${turn.turnNumber} · ${turn.activePlayer === "p1" ? p1Name : p2Name}`,
+    spotlight: spotMeta
+      ? {
+          id: spotMeta.id,
+          name: spotMeta.name,
+          nameJp: spotMeta.nameJp ?? null,
+          kind: spotMeta.kind,
+          color: spotMeta.color ?? null,
+          cost: spotMeta.cost ?? null,
+          power: spotMeta.power ?? null,
+          durability: spotMeta.durability ?? null,
+          strike: spotMeta.strike ?? null,
+          elements: spotMeta.elements ?? [],
+          keywords: spotMeta.keywords ?? [],
+          lucky: Boolean(spotMeta.lucky),
+          quick: Boolean(spotMeta.quick),
+          rulesText: spotMeta.rulesText ?? null,
+          rarity: spotMeta.rarity ?? null,
+          art: spotMeta.art ?? null,
+          artUrl: spotMeta.artUrl ?? null,
+        }
+      : null,
+    board: {
+      p1: {
+        label: p1Name,
+        life: clampReplayLife(p1Board.life),
+        soulsStanding: p1Board.souls.standing,
+        soulsRested: p1Board.souls.rested,
+        soulsTotal: p1Board.souls.total,
+        pals: p1Board.pals.length,
+        structures: p1Board.structures.length,
+        grave: p1Board.graveyardSeen.length,
+        graveTop: p1Board.graveyardTop,
+      },
+      p2: {
+        label: p2Name,
+        life: clampReplayLife(p2Board.life),
+        soulsStanding: p2Board.souls.standing,
+        soulsRested: p2Board.souls.rested,
+        soulsTotal: p2Board.souls.total,
+        pals: p2Board.pals.length,
+        structures: p2Board.structures.length,
+        grave: p2Board.graveyardSeen.length,
+        graveTop: p2Board.graveyardTop,
+      },
+    },
+  };
+
+  try {
+    obsChannel?.postMessage(payload);
+  } catch {
+    // Ignore closed or restricted BroadcastChannel.
+  }
+
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    void fetch("/api/obs-state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).catch(() => {
+      // Ignore when served from static hosting without /api/obs-state.
+    });
+  }
 }
 
 function renderSideBoard(
@@ -2784,7 +3035,7 @@ function computeActiveForkCodes(turn: BoardcastTurn, p1Board: BoardcastSideBoard
   if (!currentBoardcast) return null;
   const p1Life = getEffectiveLife(turn, "p1", p1Board);
   const p2Life = getEffectiveLife(turn, "p2", p2Board);
-  const hasOverride = hasUnsavedEdits || lifeOverrides.has(turn.turnNumber) || activeStepIndex >= 0;
+  const hasOverride = hasUnsavedEdits || explicitTurnLifeOverrides.has(turn.turnNumber) || activeStepIndex >= 0;
   if (!hasOverride) {
     return {
       forkP1Code: turn.forkP1Code,
@@ -2824,6 +3075,7 @@ function renderActiveTurn(): void {
     clearEl(topSideBoardEl);
     clearEl(bottomSideBoardEl);
     if (boardArrowLayer) clearEl(boardArrowLayer);
+    syncEditorLifeControls(null, null, null);
     dividerLabelEl.textContent = "No turns in this Boardcast replay";
     return;
   }
@@ -2866,6 +3118,7 @@ function renderActiveTurn(): void {
   const bottomBoard = bottomKey === "p1" ? p1Board : p2Board;
   renderSideBoard(topSideBoardEl, turn, topKey, topBoard, turn.activePlayer === topKey, "Opponent", activeStep);
   renderSideBoard(bottomSideBoardEl, turn, bottomKey, bottomBoard, turn.activePlayer === bottomKey, "You", activeStep);
+  syncEditorLifeControls(turn, p1Board, p2Board);
 
   dividerLabelEl.textContent = activeStep
     ? `Turn ${turn.turnNumber} · Play ${activeStepIndex + 1}/${steps.length} · ${formatTime(activeStep.tSec)}`
@@ -2887,6 +3140,7 @@ function renderActiveTurn(): void {
   }
 
   renderEventLog();
+  publishObsState();
 }
 
 function selectStep(nextStepIdx: number, opts: { seekVideo: boolean; announceStep: boolean }): void {
@@ -3243,7 +3497,8 @@ function loadBoardcastDocument(
   selectedCardId = null;
   selectedSlot = null;
   hasUnsavedEdits = false;
-  lifeOverrides.clear();
+  explicitTurnLifeOverrides.clear();
+  explicitStepLifeOverrides.clear();
 
   const matchedLib =
     (explicitMatchSlug ? findLibraryMatchBySlug(explicitMatchSlug) : null) ??
@@ -3470,6 +3725,52 @@ editorExportBtn.addEventListener("click", () => {
   exportEditedBoardcast();
 });
 
+editP1LifeDecBtn.addEventListener("click", () => {
+  const turn = currentBoardcast?.turns[activeTurnIndex];
+  if (turn) adjustTurnLife(turn, "p1", -1);
+});
+
+editP1LifeIncBtn.addEventListener("click", () => {
+  const turn = currentBoardcast?.turns[activeTurnIndex];
+  if (turn) adjustTurnLife(turn, "p1", 1);
+});
+
+editP2LifeDecBtn.addEventListener("click", () => {
+  const turn = currentBoardcast?.turns[activeTurnIndex];
+  if (turn) adjustTurnLife(turn, "p2", -1);
+});
+
+editP2LifeIncBtn.addEventListener("click", () => {
+  const turn = currentBoardcast?.turns[activeTurnIndex];
+  if (turn) adjustTurnLife(turn, "p2", 1);
+});
+
+obsOverlayBtn.addEventListener("click", () => {
+  const nextVisible = obsOverlayBar.hidden;
+  obsOverlayBar.hidden = !nextVisible;
+  obsOverlayBtn.classList.toggle("is-active", nextVisible);
+  obsOverlayBtn.setAttribute("aria-expanded", String(nextVisible));
+  syncObsOverlayUrls();
+  publishObsState();
+});
+
+obsLayoutSelect.addEventListener("change", () => {
+  syncObsOverlayUrls();
+});
+
+obsCopyUrlBtn.addEventListener("click", () => {
+  syncObsOverlayUrls();
+  publishObsState();
+  void copyWithFeedback(obsCopyUrlBtn, obsUrlInput.value, "Copied URL");
+});
+
+obsPushNowBtn.addEventListener("click", () => {
+  publishObsState();
+  setStatus("ready", "Pushed live state to OBS Overlay");
+});
+
+syncObsOverlayUrls();
+
 flipBtn.addEventListener("click", () => {
   perspectiveFlipped = !perspectiveFlipped;
   flipBtn.setAttribute("aria-pressed", String(perspectiveFlipped));
@@ -3510,11 +3811,13 @@ copyPlayLinkBtn.addEventListener("click", () => {
 eventsScopeTurnBtn.addEventListener("click", () => {
   eventScope = "turn";
   renderEventLog();
+  publishObsState();
 });
 
 eventsScopeAllBtn.addEventListener("click", () => {
   eventScope = "all";
   renderEventLog();
+  publishObsState();
 });
 
 deckTabP1.addEventListener("click", () => {

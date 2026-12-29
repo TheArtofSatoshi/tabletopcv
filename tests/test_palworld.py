@@ -1703,4 +1703,378 @@ def test_auto_graveyard_anchor_routes_discarded_pals_out_of_play():
     assert bc["turns"][-1]["p2"]["souls"]["total"] == 0
 
 
+def test_parse_life_keyframes_inline_json_and_validation(tmp_path: Path):
+    from cardvision.palworld.boardcast import parse_life_keyframes
+
+    assert parse_life_keyframes(None) == {"p1": [], "p2": []}
+    assert parse_life_keyframes("  ") == {"p1": [], "p2": []}
+
+    parsed = parse_life_keyframes("p1:180=8, p2:240=6; P1:04:00=5, p1:180=7")
+    assert parsed == {
+        "p1": [(180.0, 7), (240.0, 5)],
+        "p2": [(240.0, 6)],
+    }
+
+    kf_file = tmp_path / "life.json"
+    kf_file.write_text(
+        json.dumps(
+            {
+                "p1": [{"t": 60, "life": 9}, {"tSec": 120.5, "life": 4}],
+                "p2": {"90": 8, "180": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert parse_life_keyframes(kf_file) == {
+        "p1": [(60.0, 9), (120.5, 4)],
+        "p2": [(90.0, 8), (180.0, 0)],
+    }
+    assert parse_life_keyframes(str(kf_file)) == {
+        "p1": [(60.0, 9), (120.5, 4)],
+        "p2": [(90.0, 8), (180.0, 0)],
+    }
+    assert parse_life_keyframes([{"side": "p2", "t": 45, "life": 7}]) == {
+        "p1": [],
+        "p2": [(45.0, 7)],
+    }
+
+    with pytest.raises(ValueError):
+        parse_life_keyframes("p3:10=8")
+    with pytest.raises(ValueError):
+        parse_life_keyframes("p1:10=11")
+    with pytest.raises(ValueError):
+        parse_life_keyframes("p1:10=-1")
+    with pytest.raises(ValueError):
+        parse_life_keyframes("p1:-5=8")
+    with pytest.raises(ValueError):
+        parse_life_keyframes("not-a-keyframe")
+    with pytest.raises(FileNotFoundError):
+        parse_life_keyframes(str(tmp_path / "missing-life.json"))
+
+
+def test_estimate_life_from_frame_and_side_state():
+    from cardvision.palworld.boardcast import SideState, estimate_life_from_frame
+
+    ss = SideState(label="Player 1", life=12)
+    assert ss.life == 10
+    assert SideState.from_dict({**ss.to_dict(), "life": 0}).life == 0
+    assert SideState.from_dict({**ss.to_dict(), "life": -3}).life == 0
+
+    # Explicit frame annotations take priority and preserve 0..10 cleanly.
+    assert estimate_life_from_frame({"life": {"p1": 7, "p2": 0}}, "p1") == 7
+    assert estimate_life_from_frame({"life": {"p1": 7, "p2": 0}}, "p2") == 0
+    assert estimate_life_from_frame({"p1Life": 4}, "p1") == 4
+
+    # Empty or face-up-only frames NEVER return 0 — they return None safely.
+    assert estimate_life_from_frame({"analysisW": 1000, "analysisH": 1000, "boxes": []}, "p1") is None
+    face_only = {
+        "analysisW": 1000,
+        "analysisH": 1000,
+        "boxes": [{"class": "face", "confidence": 0.95, "box": [40, 560, 60, 80]}],
+    }
+    assert estimate_life_from_frame(face_only, "p1") is None
+
+    # High-confidence face-down cards inside P1 Life zone (vertical x in [0, 0.18], y in [0.50, 0.90])
+    # are deduplicated and low-confidence noise is ignored.
+    rec = {
+        "analysisW": 1000,
+        "analysisH": 1000,
+        "boxes": [
+            {"class": "back", "confidence": 0.91, "box": [30, 540, 60, 50]},
+            {"class": "back", "confidence": 0.88, "box": [32, 542, 60, 50]},  # duplicate overlap
+            {"class": "back", "confidence": 0.87, "box": [30, 620, 60, 50]},
+            {"class": "back", "confidence": 0.84, "box": [30, 700, 60, 50]},
+            {"class": "back", "confidence": 0.40, "box": [30, 780, 60, 50]},  # below 0.65 threshold
+            {"class": "back", "confidence": 0.95, "box": [450, 600, 60, 80]},  # outside Life zone
+        ],
+    }
+    assert estimate_life_from_frame(rec, "p1", split="vertical") == 3
+    assert estimate_life_from_frame(rec, "p2", split="vertical") is None
+
+
+def test_boardcast_life_keyframes_and_conservative_life_zone_monotonic(tmp_path: Path):
+    from cardvision.palworld.boardcast import (
+        build_boardcast_from_records,
+        decode_boardcast_fork_code,
+        generate_boardcast_from_jsonl,
+    )
+
+    sets, cards, printings = _sample_seeds()
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-life-keyframes.json")
+
+    def _rec(t: float, tracks: list[dict], boxes: list[dict] | None = None) -> dict:
+        out: dict = {"t": t, "analysisW": 1000, "analysisH": 1000, "boardGraph": {"tracks": tracks}}
+        if boxes is not None:
+            out["boxes"] = boxes
+        return out
+
+    p1_pal = {"trackId": "P1_A", "state": "VISIBLE", "box": [300, 600, 80, 110], "lockedCardId": "EBP01-011"}
+    p1_s1 = {"trackId": "P1_S1", "state": "VISIBLE", "box": [240, 860, 80, 110], "lockedCardId": "ESOUL-001"}
+    p2_s1 = {"trackId": "P2_S1", "state": "VISIBLE", "box": [480, 100, 80, 110], "lockedCardId": "ESOUL-001"}
+    p2_s2 = {"trackId": "P2_S2", "state": "VISIBLE", "box": [580, 100, 80, 110], "lockedCardId": "ESOUL-001"}
+    p2_pal = {"trackId": "P2_A", "state": "VISIBLE", "box": [480, 340, 80, 110], "lockedCardId": "ETD03-002"}
+
+    # 3 turns: T1 (t=0..18), T2 (t=24..42), T3 (t=48..60).
+    records = [
+        _rec(0.0, [p1_pal, p1_s1, p2_s1]),
+        _rec(12.0, [p1_pal, p1_s1, p2_s1]),
+        _rec(24.0, [p1_pal, p1_s1, p2_s1, p2_s2, p2_pal]),
+        _rec(36.0, [p1_pal, p1_s1, p2_s1, p2_s2, p2_pal]),
+        _rec(48.0, [p1_pal, p1_s1, p2_s1, p2_s2, p2_pal, {"trackId": "P1_S2", "state": "VISIBLE", "box": [340, 860, 80, 110], "lockedCardId": "ESOUL-001"}]),
+        _rec(60.0, [p1_pal, p1_s1, p2_s1, p2_s2, p2_pal, {"trackId": "P1_S2", "state": "VISIBLE", "box": [340, 860, 80, 110], "lockedCardId": "ESOUL-001"}]),
+    ]
+
+    # Non-monotonic keyframe p1:36=9 after p1:12=7 must stay monotonically clamped at 7, and p2:48=0 emits 0 cleanly!
+    bc = build_boardcast_from_records(
+        records,
+        cat,
+        split="vertical",
+        min_turn_gap_sec=18.0,
+        leave_grace_frames=0,
+        life_overrides="p1:12=7,p1:36=9,p2:24=5,p2:48=0",
+    )
+    assert len(bc["turns"]) == 3
+    assert [t["p1"]["life"] for t in bc["turns"]] == [7, 7, 7]
+    assert [t["p2"]["life"] for t in bc["turns"]] == [10, 5, 0]
+    # Fork code safely clamps life=0 -> 1 for playable simulator fork while boardcast.json keeps 0.
+    fork_final = decode_boardcast_fork_code(bc["turns"][2]["forkP1Code"])
+    assert fork_final is not None and fork_final["p"][1]["life"] == 1
+
+    # Also test face-down Life-zone visual detection with single-frame occlusion noise ignored:
+    def _life_boxes(count: int) -> list[dict]:
+        return [
+            {"class": "back", "confidence": 0.90, "box": [30, 520 + i * 36, 50, 28]}
+            for i in range(count)
+        ]
+
+    # Sequence for P1 face-down Life cards: 8, 8, (0 occluded blip), 8, 6, 6, (9 noisy extra), 6
+    # Expected monotonic confirmed series: 10 -> 8 -> 8 -> 8 -> 8 -> 6 -> 6 -> 6
+    vis_counts = [8, 8, 0, 8, 6, 6, 9, 6]
+    vis_records = [
+        _rec(float(i * 10), [p1_pal, p1_s1, p2_s1], boxes=_life_boxes(cnt))
+        for i, cnt in enumerate(vis_counts)
+    ]
+    bc_vis = build_boardcast_from_records(
+        vis_records,
+        cat,
+        split="vertical",
+        min_turn_gap_sec=100.0,
+        leave_grace_frames=0,
+    )
+    assert bc_vis["turns"][0]["p1"]["life"] == 6
+    assert bc_vis["turns"][0]["p2"]["life"] == 10  # never invented drop on P2!
+
+    # Test CLI round-trip via generate_boardcast_from_jsonl with --life-keyframes.
+    jsonl_path = tmp_path / "infer.jsonl"
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(json.dumps(doc), encoding="utf-8")
+    out_path = tmp_path / "boardcast.json"
+    generate_boardcast_from_jsonl(
+        jsonl_path,
+        cat_path,
+        out_path,
+        split="vertical",
+        min_turn_gap_sec=18.0,
+        leave_grace_frames=0,
+        life_overrides="p1:0=8,p2:24=4",
+    )
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert [t["p1"]["life"] for t in written["turns"]] == [8, 8, 8]
+    assert [t["p2"]["life"] for t in written["turns"]] == [10, 4, 4]
+
+
+def test_palworld_cli_life_keyframes_flags():
+    from cardvision.cli import build_parser
+
+    parser = build_parser()
+    bc_args = parser.parse_args(
+        [
+            "palworld",
+            "boardcast",
+            "--jsonl",
+            "a.jsonl",
+            "--catalog",
+            "c.json",
+            "--out",
+            "out.json",
+            "--life-keyframes",
+            "p1:180=8,p2:240=6",
+        ]
+    )
+    assert bc_args.life_keyframes == "p1:180=8,p2:240=6"
+
+    ing_args = parser.parse_args(
+        [
+            "palworld",
+            "ingest",
+            "match.mp4",
+            "--release",
+            "release.json",
+            "--out",
+            "out.json",
+            "--life-keyframes",
+            "life.json",
+        ]
+    )
+    assert ing_args.life_keyframes == "life.json"
+
+
+def test_obs_overlay_routes_sse_and_zero_innerhtml():
+    import re
+    import shutil
+    import subprocess
+    import threading
+    import urllib.error
+    import urllib.request
+
+    root = Path(__file__).resolve().parents[1]
+    tracker_dir = root / "examples" / "palworld-tracker"
+
+    # Security hygiene: zero `.innerHTML` anywhere in palworld-tracker source files.
+    for path in sorted(tracker_dir.iterdir()):
+        if path.suffix in {".html", ".js", ".ts", ".mjs"}:
+            assert ".innerHTML" not in path.read_text(encoding="utf-8"), path.name
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available on PATH")
+
+    proc = subprocess.Popen(
+        [node, str(tracker_dir / "serve.mjs"), "--obs-only", "--port", "0"],
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        base_url: str | None = None
+        for _ in range(20):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            m = re.search(r"http://127\.0\.0\.1:(\d+)/obs", line)
+            if m:
+                base_url = f"http://127.0.0.1:{m.group(1)}"
+                break
+        assert base_url is not None, f"serve.mjs did not report OBS URL (rc={proc.poll()})"
+
+        # Verify /obs, /overlay, /obs.css, /obs.js serve cleanly.
+        for route, expected_ct, needle in (
+            ("/obs", "text/html", "/obs.js"),
+            ("/overlay", "text/html", "card-spotlight"),
+            ("/obs.css", "text/css", ".bg-chroma"),
+            ("/obs.js", "application/javascript", "tabletopcv-obs-overlay"),
+        ):
+            with urllib.request.urlopen(f"{base_url}{route}", timeout=5) as resp:
+                assert resp.status == 200
+                assert expected_ct in resp.headers.get("Content-Type", "")
+                body = resp.read().decode("utf-8")
+                assert needle in body
+
+        # Initial GET /api/obs-state
+        with urllib.request.urlopen(f"{base_url}/api/obs-state", timeout=5) as resp:
+            assert resp.status == 200
+            initial = json.loads(resp.read().decode("utf-8"))
+            assert initial["ok"] is True
+            assert initial["seq"] == 0
+            assert initial["state"] is None
+
+        # POST /api/obs-state updates state
+        payload = {
+            "source": "boardcast",
+            "turnNumber": 5,
+            "activePlayer": "p1",
+            "spotlight": {
+                "id": "EBP01-011",
+                "name": "Rooby",
+                "kind": "pal",
+                "color": "Red",
+                "cost": 1,
+                "power": 300,
+                "strike": 1,
+            },
+            "board": {
+                "p1": {"label": "Alice", "life": 7, "soulsStanding": 3, "soulsTotal": 4, "pals": 2, "grave": 1},
+                "p2": {"label": "Bob", "life": 6, "soulsStanding": 2, "soulsTotal": 4, "pals": 1, "grave": 2},
+            },
+        }
+        req = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            posted = json.loads(resp.read().decode("utf-8"))
+            assert posted["ok"] is True
+            assert posted["seq"] == 1
+
+        # GET /api/obs-state returns posted state
+        with urllib.request.urlopen(f"{base_url}/api/obs-state", timeout=5) as resp:
+            fetched = json.loads(resp.read().decode("utf-8"))
+            assert fetched["seq"] == 1
+            assert fetched["state"]["spotlight"]["id"] == "EBP01-011"
+            assert fetched["state"]["board"]["p1"]["life"] == 7
+
+        # SSE stream receives existing state AND a newly pushed state
+        sse_events: list[dict] = []
+
+        def _read_sse() -> None:
+            with urllib.request.urlopen(f"{base_url}/api/obs-state?stream=1", timeout=5) as resp:
+                assert "text/event-stream" in resp.headers.get("Content-Type", "")
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8").strip()
+                    if line.startswith("data:"):
+                        sse_events.append(json.loads(line[5:].strip()))
+                        if len(sse_events) >= 2:
+                            break
+
+        reader = threading.Thread(target=_read_sse, daemon=True)
+        reader.start()
+
+        # Wait briefly for initial SSE snapshot, then push a second update.
+        import time
+
+        deadline = time.monotonic() + 3.0
+        while not sse_events and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(sse_events) >= 1 and sse_events[0]["seq"] == 1
+
+        payload2 = {**payload, "turnNumber": 6}
+        req2 = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=json.dumps(payload2).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as resp:
+            assert resp.status == 200
+        reader.join(timeout=3.0)
+        assert len(sse_events) >= 2
+        assert sse_events[1]["seq"] == 2
+        assert sse_events[1]["state"]["turnNumber"] == 6
+
+        # Invalid JSON returns 400
+        bad_req = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=b"{bad",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert exc_info.value.code == 400
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+
 

@@ -27,6 +27,13 @@ const cameraBtn = byId<HTMLButtonElement>("camera-btn");
 const mediaInput = byId<HTMLInputElement>("media-input");
 const timeBtn = byId<HTMLButtonElement>("time-btn");
 const obsBtn = byId<HTMLButtonElement>("obs-btn");
+const obsOverlayBtn = byId<HTMLButtonElement>("obs-overlay-btn");
+const obsOverlayBar = byId<HTMLElement>("obs-overlay-bar");
+const obsUrlInput = byId<HTMLInputElement>("obs-url-input");
+const obsLayoutSelect = byId<HTMLSelectElement>("obs-layout-select");
+const obsCopyUrlBtn = byId<HTMLButtonElement>("obs-copy-url-btn");
+const obsPushNowBtn = byId<HTMLButtonElement>("obs-push-now-btn");
+const obsOpenLink = byId<HTMLAnchorElement>("obs-open-link");
 const exportBtn = byId<HTMLButtonElement>("export-btn");
 const exportBoardcastBtn = byId<HTMLButtonElement>("export-boardcast-btn");
 const videoEl = byId<HTMLVideoElement>("video");
@@ -72,8 +79,115 @@ let loopTimer: number | null = null;
 let busy = false;
 let pendingSeekStep = false;
 let lastDisplayedCardId: string | null = null;
+let lastSpotlightCard: PalworldCatalogCardMeta | null = null;
 let activeInferredSide: PalworldPlayerSide = "p1";
 let copyFeedbackTimer: number | null = null;
+let obsUrlCopyTimer: number | null = null;
+let lastObsPostMs = 0;
+
+const OBS_CHANNEL_NAME = "tabletopcv-obs-overlay";
+const obsChannel: BroadcastChannel | null =
+  typeof BroadcastChannel === "function" ? new BroadcastChannel(OBS_CHANNEL_NAME) : null;
+
+function buildObsOverlayUrl(preview = false): string {
+  const layout = obsLayoutSelect.value || "corner";
+  const base =
+    window.location.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://127.0.0.1:8766";
+  const url = new URL("/obs", base);
+  if (layout !== "corner") url.searchParams.set("layout", layout);
+  if (preview) url.searchParams.set("bg", "dark");
+  return url.toString();
+}
+
+function syncObsOverlayUrls(): void {
+  obsUrlInput.value = buildObsOverlayUrl(false);
+  obsOpenLink.href = buildObsOverlayUrl(true);
+}
+
+function publishTrackerObsState(opts: { force?: boolean; card?: PalworldCatalogCardMeta | null } = {}): void {
+  const now = Date.now();
+  if (!opts.force && now - lastObsPostMs < 350) return;
+  lastObsPostMs = now;
+
+  const snap = lastSnapshot;
+  const spot = opts.card ?? snap?.featuredCard ?? lastSpotlightCard ?? null;
+  const latestEv = snap && snap.recentEvents.length > 0 ? snap.recentEvents[snap.recentEvents.length - 1] : null;
+  const p1Label = p1NameInput.value.trim() || snap?.p1.label || "Player 1";
+  const p2Label = p2NameInput.value.trim() || snap?.p2.label || "Player 2";
+
+  const payload = {
+    source: "tracker",
+    updatedAt: now,
+    title: `${p1Label} vs ${p2Label}`,
+    turnNumber: snap?.turnNumber ?? 1,
+    activePlayer: snap?.activePlayer ?? "p1",
+    timeOfDay: snap?.timeOfDay ?? "day",
+    headline: latestEv?.summary ?? (spot ? spot.name : `${p1Label} vs ${p2Label}`),
+    spotlight: spot
+      ? {
+          id: spot.id,
+          name: spot.name,
+          nameJp: spot.nameJp ?? null,
+          kind: spot.kind,
+          color: spot.color ?? null,
+          cost: spot.cost ?? null,
+          power: spot.power ?? null,
+          durability: spot.durability ?? null,
+          strike: spot.strike ?? null,
+          elements: spot.elements ?? [],
+          keywords: spot.keywords ?? [],
+          lucky: Boolean(spot.lucky),
+          quick: Boolean(spot.quick),
+          rulesText: spot.rulesText ?? null,
+          rarity: spot.rarity ?? null,
+          art: spot.art ?? null,
+          artUrl: spot.artUrl ?? null,
+        }
+      : null,
+    board: {
+      p1: {
+        label: p1Label,
+        life: 10,
+        soulsStanding: snap?.p1.souls.standing ?? 0,
+        soulsRested: snap?.p1.souls.rested ?? 0,
+        soulsTotal: snap?.p1.souls.total ?? 0,
+        pals: snap?.p1.pals.length ?? 0,
+        structures: snap?.p1.structures.length ?? 0,
+        grave: snap?.p1.graveyardSeen.length ?? 0,
+        graveTop: snap?.p1.graveyardTop?.cardId ?? null,
+      },
+      p2: {
+        label: p2Label,
+        life: 10,
+        soulsStanding: snap?.p2.souls.standing ?? 0,
+        soulsRested: snap?.p2.souls.rested ?? 0,
+        soulsTotal: snap?.p2.souls.total ?? 0,
+        pals: snap?.p2.pals.length ?? 0,
+        structures: snap?.p2.structures.length ?? 0,
+        grave: snap?.p2.graveyardSeen.length ?? 0,
+        graveTop: snap?.p2.graveyardTop?.cardId ?? null,
+      },
+    },
+  };
+
+  try {
+    obsChannel?.postMessage(payload);
+  } catch {
+    // Ignore restricted BroadcastChannel.
+  }
+
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    void fetch("/api/obs-state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).catch(() => {
+      // Ignore if server does not expose /api/obs-state.
+    });
+  }
+}
 
 function setStatus(kind: "idle" | "ready" | "error", text: string): void {
   statusBadge.className = `status-text status-${kind}`;
@@ -98,7 +212,9 @@ function formatTime(sec: number): string {
 
 function renderSpotlight(card: PalworldCatalogCardMeta | null): void {
   if (!card) return;
-  if (lastDisplayedCardId === card.id) return;
+  lastSpotlightCard = card;
+  const changed = lastDisplayedCardId !== card.id;
+  if (!changed) return;
   lastDisplayedCardId = card.id;
   spotlightIdEl.textContent = card.rarity ? `${card.id} · ${card.rarity}` : card.id;
   clearEl(spotlightBody);
@@ -171,6 +287,7 @@ function renderSpotlight(card: PalworldCatalogCardMeta | null): void {
     link.textContent = "Open on PalworldCenter.com";
     spotlightBody.appendChild(link);
   }
+  publishTrackerObsState({ force: true, card });
 }
 
 function pinCardInSpotlight(cardId: string, fallbackName?: string | null): void {
@@ -181,6 +298,7 @@ function pinCardInSpotlight(cardId: string, fallbackName?: string | null): void 
     kind: cardId.toUpperCase().includes("SOUL") ? "soul" : "pal",
   };
   renderSpotlight(cardMeta);
+  publishTrackerObsState({ force: true, card: cardMeta });
 }
 
 function renderInferredDeck(snap: PalworldMatchSnapshot | null): void {
@@ -286,6 +404,7 @@ function renderSnapshot(snap: PalworldMatchSnapshot): void {
     li.appendChild(btn);
     eventListEl.appendChild(li);
   }
+  publishTrackerObsState();
 }
 
 function drawOverlay(snap: PalworldMatchSnapshot, sourceWidth: number, sourceHeight: number): void {
@@ -562,6 +681,43 @@ timeBtn.addEventListener("click", () => {
 obsBtn.addEventListener("click", () => {
   document.body.classList.toggle("obs-transparent");
 });
+
+obsOverlayBtn.addEventListener("click", () => {
+  const nextVisible = obsOverlayBar.hidden;
+  obsOverlayBar.hidden = !nextVisible;
+  obsOverlayBtn.setAttribute("aria-expanded", String(nextVisible));
+  syncObsOverlayUrls();
+  publishTrackerObsState({ force: true });
+});
+
+obsLayoutSelect.addEventListener("change", () => {
+  syncObsOverlayUrls();
+});
+
+obsCopyUrlBtn.addEventListener("click", () => {
+  syncObsOverlayUrls();
+  publishTrackerObsState({ force: true });
+  void navigator.clipboard
+    .writeText(obsUrlInput.value)
+    .then(() => {
+      obsCopyUrlBtn.textContent = "Copied URL";
+      if (obsUrlCopyTimer !== null) window.clearTimeout(obsUrlCopyTimer);
+      obsUrlCopyTimer = window.setTimeout(() => {
+        obsCopyUrlBtn.textContent = "Copy OBS URL";
+        obsUrlCopyTimer = null;
+      }, 1500);
+    })
+    .catch((err) => {
+      setStatus("error", `Clipboard error: ${String(err)}`);
+    });
+});
+
+obsPushNowBtn.addEventListener("click", () => {
+  publishTrackerObsState({ force: true });
+  setStatus("ready", "Pushed live state to OBS Overlay");
+});
+
+syncObsOverlayUrls();
 
 applyDeckBtn.addEventListener("click", () => {
   if (!liveHandle) return;

@@ -74,6 +74,14 @@
           </svg>
           <span id="flip-btn-label">View: P1 bottom</span>
         </button>
+        <button id="obs-overlay-btn" type="button" class="btn" aria-expanded="false" aria-controls="obs-overlay-bar">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="14" rx="2"></rect>
+            <path d="M8 20h8"></path>
+            <path d="M12 18v2"></path>
+          </svg>
+          <span>OBS Overlay</span>
+        </button>
         <a href="/" class="btn btn-ghost">
           <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
             <line x1="19" y1="12" x2="5" y2="12"></line>
@@ -83,6 +91,29 @@
         </a>
       </div>
     </header>
+
+    <section id="obs-overlay-bar" class="obs-bar" aria-label="OBS Browser Source overlay" hidden>
+      <div class="obs-bar-lead">
+        <span class="obs-bar-badge">OBS Browser Source</span>
+        <input
+          id="obs-url-input"
+          type="text"
+          class="editor-input obs-url-input"
+          readonly
+          aria-label="OBS Browser Source URL"
+        />
+        <select id="obs-layout-select" class="editor-input obs-layout-select" aria-label="OBS overlay layout">
+          <option value="corner">Corner</option>
+          <option value="lower-third">Lower-third</option>
+          <option value="sidebar">Sidebar</option>
+        </select>
+      </div>
+      <div class="obs-bar-actions">
+        <button id="obs-copy-url-btn" type="button" class="btn btn-sm btn-primary">Copy OBS URL</button>
+        <button id="obs-push-now-btn" type="button" class="btn btn-sm">Push live</button>
+        <a id="obs-open-link" href="/obs?bg=dark" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">Open preview</a>
+      </div>
+    </section>
 
     <form id="editor-bar" class="editor-bar" aria-labelledby="editor-bar-label" hidden>
       <span id="editor-bar-label" class="visually-hidden">Replay metadata editor</span>
@@ -140,6 +171,29 @@
             enterkeyhint="done"
             placeholder="Player 2"
           />
+        </div>
+        <div class="editor-field editor-life-group" id="editor-life-group">
+          <span class="editor-label" id="edit-life-scope-label">Turn Life (0–10)</span>
+          <div class="editor-life-controls">
+            <div class="editor-life-stepper is-p1" role="group" aria-label="Player 1 Life">
+              <span class="editor-player-dot side-p1" aria-hidden="true"></span>
+              <span class="editor-life-tag">P1</span>
+              <button id="edit-p1-life-dec" type="button" class="life-btn" aria-label="Decrease P1 Life">−</button>
+              <strong id="edit-p1-life-val" class="editor-life-val">10</strong>
+              <button id="edit-p1-life-inc" type="button" class="life-btn" aria-label="Increase P1 Life">+</button>
+            </div>
+            <div class="editor-life-stepper is-p2" role="group" aria-label="Player 2 Life">
+              <span class="editor-player-dot side-p2" aria-hidden="true"></span>
+              <span class="editor-life-tag">P2</span>
+              <button id="edit-p2-life-dec" type="button" class="life-btn" aria-label="Decrease P2 Life">−</button>
+              <strong id="edit-p2-life-val" class="editor-life-val">10</strong>
+              <button id="edit-p2-life-inc" type="button" class="life-btn" aria-label="Increase P2 Life">+</button>
+            </div>
+            <label class="editor-life-carry" for="edit-life-carry">
+              <input id="edit-life-carry" type="checkbox" checked />
+              <span>Apply Life to remaining turns</span>
+            </label>
+          </div>
         </div>
       </div>
       <div class="editor-bar-actions">

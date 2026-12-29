@@ -132,6 +132,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     bc.add_argument("--min-turn-gap", type=float, default=18.0, help="minimum seconds between auto-detected turns (default: 18)")
     bc.add_argument("--every", type=float, default=None, help="sampling cadence in seconds (recorded in metadata)")
+    bc.add_argument(
+        "--life-keyframes",
+        default=None,
+        metavar="SPEC",
+        help="optional Life keyframes (e.g. 'p1:180=8,p2:240=6' or path to JSON file)",
+    )
     bc.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
 
     ing = sub.add_parser(
@@ -204,6 +210,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     ing.add_argument("--youtube-id", metavar="ID", help="override auto-extracted YouTube video ID")
     ing.add_argument("--workdir", type=Path, metavar="DIR", help="optional persistent working directory for video, frames, and JSONL")
     ing.add_argument("--min-turn-gap", type=float, default=20.0, help="minimum seconds between auto-detected turns (default: 20)")
+    ing.add_argument(
+        "--life-keyframes",
+        default=None,
+        metavar="SPEC",
+        help="optional Life keyframes (e.g. 'p1:180=8,p2:240=6' or path to JSON file)",
+    )
     ing.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
 
 
@@ -372,6 +384,7 @@ def run(args: argparse.Namespace) -> int:
                 split=args.split,
                 min_turn_gap_sec=args.min_turn_gap,
                 sample_every_sec=args.every,
+                life_overrides=args.life_keyframes,
             )
         except Exception as exc:
             print(f"tabletopcv palworld boardcast: {exc}", file=sys.stderr)
@@ -419,6 +432,7 @@ def run(args: argparse.Namespace) -> int:
                 p2_label=args.p2,
                 workdir=args.workdir,
                 min_turn_gap_sec=args.min_turn_gap,
+                life_overrides=args.life_keyframes,
                 motion_gated=args.motion_gated,
                 dense_every=args.dense_every,
                 change_thresh=args.change_thresh,

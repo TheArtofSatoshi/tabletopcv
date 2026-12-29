@@ -565,6 +565,7 @@ def ingest_palworld_match(
     workdir: Path | None = None,
     min_turn_gap_sec: float = 20.0,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
+    life_overrides: str | Path | dict[str, object] | list[dict[str, object]] | None = None,
     motion_gated: bool = False,
     dense_every: float = 1.5,
     change_thresh: float = 6.0,
@@ -688,6 +689,7 @@ def ingest_palworld_match(
             split=split,
             min_turn_gap_sec=min_turn_gap_sec,
             sample_every_sec=effective_every,
+            life_overrides=life_overrides,
             homepage=homepage,
         )
         return PalworldIngestSummary(

@@ -88,15 +88,16 @@ const { values } = parseArgs({
     images: { type: "string" },
     file: { type: "string" },
     boardcast: { type: "string", multiple: true },
+    "obs-only": { type: "boolean", default: false },
     port: { type: "string", default: "8766" },
   },
 });
 
 const boardcastInputs = (values.boardcast ?? []).map((f) => resolve(f)).filter((f) => existsSync(f));
 
-if (!values.release && boardcastInputs.length === 0) {
+if (!values.release && boardcastInputs.length === 0 && !values["obs-only"]) {
   console.error(
-    "Usage: node examples/palworld-tracker/serve.mjs [--release DIR] [--images DIR] [--file VIDEO] [--boardcast FILE.json ...] [--port 8766]",
+    "Usage: node examples/palworld-tracker/serve.mjs [--release DIR] [--images DIR] [--file VIDEO] [--boardcast FILE.json ...] [--obs-only] [--port 8766]",
   );
   process.exit(2);
 }
@@ -105,7 +106,8 @@ const releaseDir = values.release ? resolve(values.release) : null;
 const imagesDir = values.images ? resolve(values.images) : null;
 const mediaFile = values.file ? resolve(values.file) : null;
 const boardcastFile = boardcastInputs[0] ?? null;
-const port = Number.parseInt(values.port, 10) || 8766;
+const parsedPort = Number.parseInt(values.port, 10);
+const port = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : 8766;
 
 // Build in-memory multi-match replay library index from all `--boardcast` files.
 const boardcastLibrary = [];
@@ -168,9 +170,159 @@ const [overlayBuilt, boardcastBuilt] = await Promise.all([
 const overlayJs = overlayBuilt.outputFiles[0].text;
 const boardcastJs = boardcastBuilt.outputFiles[0].text;
 
+// In-memory OBS Browser Source state relay (shared across Chrome operator tab and OBS CEF process).
+const OBS_STATE_MAX_BYTES = 262144;
+let obsStateSeq = 0;
+let obsStateUpdatedAt = 0;
+let obsLatestState = null;
+const obsSseClients = new Set();
+
+function broadcastObsSse(envelopeJson) {
+  const frame = `event: state\ndata: ${envelopeJson}\n\n`;
+  for (const client of obsSseClients) {
+    try {
+      client.write(frame);
+    } catch {
+      obsSseClients.delete(client);
+    }
+  }
+}
+
+function handleObsStateEndpoint(req, res, url) {
+  const corsHeaders = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Cross-Origin-Resource-Policy": "cross-origin",
+  };
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, corsHeaders);
+    res.end();
+    return;
+  }
+  if (req.method === "GET") {
+    const wantsStream =
+      url.searchParams.get("stream") === "1" ||
+      String(req.headers.accept ?? "").includes("text/event-stream");
+    if (wantsStream) {
+      res.writeHead(200, {
+        ...corsHeaders,
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      });
+      res.write(": connected\n\n");
+      if (obsLatestState !== null) {
+        const envelope = JSON.stringify({
+          ok: true,
+          seq: obsStateSeq,
+          updatedAt: obsStateUpdatedAt,
+          state: obsLatestState,
+        });
+        res.write(`event: state\ndata: ${envelope}\n\n`);
+      }
+      obsSseClients.add(res);
+      const keepalive = setInterval(() => {
+        try {
+          res.write(": keepalive\n\n");
+        } catch {
+          clearInterval(keepalive);
+          obsSseClients.delete(res);
+        }
+      }, 20000);
+      req.on("close", () => {
+        clearInterval(keepalive);
+        obsSseClients.delete(res);
+      });
+      return;
+    }
+    const body = JSON.stringify({
+      ok: true,
+      seq: obsStateSeq,
+      updatedAt: obsStateUpdatedAt,
+      state: obsLatestState,
+    });
+    res.writeHead(200, {
+      ...corsHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(body);
+    return;
+  }
+  if (req.method === "POST") {
+    const chunks = [];
+    let totalBytes = 0;
+    let aborted = false;
+    req.on("data", (chunk) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > OBS_STATE_MAX_BYTES) {
+        aborted = true;
+        res.writeHead(413, { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Payload too large" }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (aborted) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+      } catch {
+        res.writeHead(400, { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON" }));
+        return;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        res.writeHead(400, { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "JSON object required" }));
+        return;
+      }
+      obsStateSeq += 1;
+      obsStateUpdatedAt = Date.now();
+      obsLatestState = { ...parsed, updatedAt: parsed.updatedAt ?? obsStateUpdatedAt };
+      const envelope = JSON.stringify({
+        ok: true,
+        seq: obsStateSeq,
+        updatedAt: obsStateUpdatedAt,
+        state: obsLatestState,
+      });
+      broadcastObsSse(envelope);
+      res.writeHead(200, {
+        ...corsHeaders,
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({ ok: true, seq: obsStateSeq, updatedAt: obsStateUpdatedAt }));
+    });
+    return;
+  }
+  res.writeHead(405, { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify({ ok: false, error: "Method not allowed" }));
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
   const p = url.pathname;
+  if (p === "/api/obs-state") {
+    handleObsStateEndpoint(req, res, url);
+    return;
+  }
+  if (p === "/obs" || p === "/obs/" || p === "/obs.html" || p === "/overlay" || p === "/overlay/") {
+    sendFile(req, res, join(trackerDir, "obs.html"), { coopCoep: false });
+    return;
+  }
+  if (p === "/obs.css") {
+    sendFile(req, res, join(trackerDir, "obs.css"), { coopCoep: false });
+    return;
+  }
+  if (p === "/obs.js") {
+    sendFile(req, res, join(trackerDir, "obs.js"), { coopCoep: false });
+    return;
+  }
   if (p === "/" || p === "/overlay.html") {
     sendFile(req, res, join(trackerDir, "overlay.html"), { coopCoep: true });
     return;
@@ -257,7 +409,9 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, "127.0.0.1", () => {
-  const base = `http://127.0.0.1:${port}/`;
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  const base = `http://127.0.0.1:${actualPort}/`;
   const mediaPath = mediaFile ? `/media/${encodeURIComponent(basename(mediaFile))}` : "";
   const fileSuffix = mediaPath ? `?file=${mediaPath}` : "";
   const videoSuffix = mediaPath ? `?video=${mediaPath}` : "";
@@ -268,4 +422,5 @@ server.listen(port, "127.0.0.1", () => {
   console.log(
     `Palworld Boardcast:   ${base}boardcast${videoSuffix}${boardcastFile ? ` (${basename(boardcastFile)})` : ""}`,
   );
+  console.log(`OBS Browser Source:   ${base}obs`);
 });

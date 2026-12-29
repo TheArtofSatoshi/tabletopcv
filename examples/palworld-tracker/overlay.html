@@ -39,6 +39,7 @@
         </div>
         <button id="time-btn" type="button" class="btn">Day</button>
         <button id="obs-btn" type="button" class="btn btn-ghost">OBS mode</button>
+        <button id="obs-overlay-btn" type="button" class="btn" aria-expanded="false" aria-controls="obs-overlay-bar">OBS Overlay</button>
         <button id="export-btn" type="button" class="btn btn-ghost">Timeline JSON</button>
         <button id="export-boardcast-btn" type="button" class="btn btn-primary">Export Boardcast</button>
         <a id="boardcast-link" href="/boardcast" class="btn btn-ghost">
@@ -51,6 +52,29 @@
         </a>
       </div>
     </header>
+
+    <section id="obs-overlay-bar" class="obs-bar" aria-label="OBS Browser Source overlay" hidden>
+      <div class="obs-bar-lead">
+        <span class="obs-bar-badge">OBS Browser Source</span>
+        <input
+          id="obs-url-input"
+          type="text"
+          class="obs-url-input"
+          readonly
+          aria-label="OBS Browser Source URL"
+        />
+        <select id="obs-layout-select" class="obs-layout-select" aria-label="OBS overlay layout">
+          <option value="corner">Corner</option>
+          <option value="lower-third">Lower-third</option>
+          <option value="sidebar">Sidebar</option>
+        </select>
+      </div>
+      <div class="obs-bar-actions">
+        <button id="obs-copy-url-btn" type="button" class="mini-btn">Copy OBS URL</button>
+        <button id="obs-push-now-btn" type="button" class="mini-btn">Push live</button>
+        <a id="obs-open-link" href="/obs?bg=dark" target="_blank" rel="noopener noreferrer" class="mini-btn mini-link">Open preview</a>
+      </div>
+    </section>
 
     <main class="layout">
       <section class="stage-column">
