@@ -37,6 +37,7 @@ _PRIOR_COLOR_BOOST = 0.04
 _PRIOR_POOL_BOOST = 0.05
 _PRIOR_RESCORE_MARGIN = 0.02
 _PRIOR_MIN_COLORED_EVIDENCE = 4
+_GRAVEYARD_CLUSTER_RADIUS = 0.095
 
 # Default two-player overhead layout matching examples/palworld-tracker/zones.ts.
 DEFAULT_ZONES: dict[str, dict[str, tuple[float, float, float, float]]] = {
@@ -229,13 +230,16 @@ def classify_table_zone(nx: float, ny: float, split: str = "vertical") -> tuple[
     """Classify a normalized ``(nx, ny)`` point into ``(side, zone)``."""
     if split == "horizontal":
         side = "p1" if nx < 0.5 else "p2"
-        # Side-by-side table cameras (e.g. left player = P1, right player = P2):
-        # outer flanks hold Soul Area / Graveyard, center holds Base.
-        rel_x = nx * 2.0 if side == "p1" else (1.0 - nx) * 2.0
-        if rel_x < 0.36:
-            return side, "soul-area"
-        if ny > 0.78 and rel_x < 0.55:
+        # Side-by-side table cameras (left player = P1 facing right, right player = P2 facing left,
+        # rotated 180°): each player's right-hand corner holds Deck + face-up Graveyard
+        # (bottom-left for P1, top-right for P2), outer flanks hold Soul Area, center holds Base.
+        if side == "p1" and nx < 0.28 and ny > 0.68:
             return side, "graveyard"
+        if side == "p2" and nx > 0.65 and ny < 0.24:
+            return side, "graveyard"
+        rel_x = nx * 2.0 if side == "p1" else (1.0 - nx) * 2.0
+        if rel_x < 0.34:
+            return side, "soul-area"
         return side, "base"
 
     for side in ("p1", "p2"):
@@ -244,6 +248,106 @@ def classify_table_zone(nx: float, ny: float, split: str = "vertical") -> tuple[
             if _point_in_box(nx, ny, rects[zone_name]):
                 return side, zone_name
     return ("p1" if ny >= 0.5 else "p2"), "base"
+
+
+def _is_graveyard_candidate_region(side: str, nx: float, ny: float, split: str) -> bool:
+    """Return True if ``(nx, ny)`` lies in an outer flank/corner that can host a discard pile."""
+    if split == "horizontal":
+        return (ny > 0.62 or nx < 0.24) if side == "p1" else (ny < 0.30 or nx > 0.76)
+    return (nx > 0.66 or (ny > 0.72 and nx > 0.58)) if side == "p1" else (nx < 0.34 or (ny < 0.24 and nx < 0.42))
+
+
+def _is_canonical_graveyard_corner(side: str, nx: float, ny: float, split: str) -> bool:
+    """Return True if ``(nx, ny)`` lies in the player's right-hand Graveyard corner quadrant."""
+    if split == "horizontal":
+        return (nx < 0.32 and ny > 0.64) if side == "p1" else (nx > 0.62 and ny < 0.28)
+    return (nx > 0.68 and ny > 0.58) if side == "p1" else (nx < 0.32 and ny < 0.40)
+
+
+def _infer_graveyard_anchors(
+    records: list[dict[str, Any]],
+    catalog: Catalog,
+    split: str,
+    *,
+    canonical_ids: bool = True,
+) -> dict[str, tuple[float, float] | None]:
+    """Pass 1 zero-input spatial detector: locate each player's face-up Graveyard pile anchor.
+
+    A physical Graveyard pile sits in an outer corner/flank of the player's mat and exhibits
+    sustained card-identity churn (multiple distinct cards stacked sequentially at one fixed
+    coordinate) and/or persistent Event card detections (Events never remain in play).
+    """
+    by_side: dict[str, list[tuple[float, float, str, str]]] = {"p1": [], "p2": []}
+    for rec in records:
+        fw = float(rec.get("analysisW") or rec.get("frameW") or 1280)
+        fh = float(rec.get("analysisH") or rec.get("frameH") or 720)
+        tracks, _ = _extract_tracks_and_boxes(rec)
+        for tr in tracks:
+            if tr.get("state") not in ("VISIBLE", "OCCLUDED_BY", "MOVING"):
+                continue
+            if tr.get("cls") == 2:
+                continue
+            raw_cid = tr.get("lockedCardId") or (tr.get("rawTopId") if tr.get("rawAccepted") else None)
+            box = tr.get("box")
+            if not raw_cid or not box or len(box) < 4:
+                continue
+            cid = _resolve_canonical_id(catalog, str(raw_cid), canonical_ids)
+            kind = (catalog.card(cid).kind or "pal").lower() if cid in catalog else "pal"
+            if kind == "soul":
+                continue
+            nx = (float(box[0]) + 0.5 * float(box[2])) / max(1.0, fw)
+            ny = (float(box[1]) + 0.5 * float(box[3])) / max(1.0, fh)
+            side = ("p1" if nx < 0.5 else "p2") if split == "horizontal" else ("p1" if ny >= 0.5 else "p2")
+            by_side[side].append((nx, ny, cid, kind))
+
+    anchors: dict[str, tuple[float, float] | None] = {"p1": None, "p2": None}
+    for side in ("p1", "p2"):
+        pts = by_side[side]
+        cands = [pt for pt in pts if _is_graveyard_candidate_region(side, pt[0], pt[1], split)]
+        if not cands:
+            continue
+        # Deduplicate candidate centers on a fine 40x40 grid for fast evaluation.
+        grid_seen: dict[tuple[int, int], tuple[float, float]] = {}
+        for cx, cy, _, _ in cands:
+            key = (int(cx * 40), int(cy * 40))
+            if key not in grid_seen:
+                grid_seen[key] = (cx, cy)
+
+        best: tuple[float, list[tuple[float, float, str, str]]] | None = None
+        for cx, cy in grid_seen.values():
+            near = [pt for pt in pts if math.hypot(pt[0] - cx, pt[1] - cy) <= 0.085]
+            distinct = {pt[2] for pt in near}
+            events = {pt[2] for pt in near if pt[3] == "event"}
+            in_corner = _is_canonical_graveyard_corner(side, cx, cy, split)
+            if in_corner:
+                qualifies = (
+                    len(distinct) >= 3
+                    or (len(events) >= 1 and len(near) >= 6)
+                    or (len(distinct) >= 2 and len(near) >= 12)
+                )
+            else:
+                qualifies = (
+                    (len(distinct) >= 3 and len(near) >= 15)
+                    or (len(events) >= 1 and len(near) >= 8)
+                )
+            if not qualifies:
+                continue
+            score = (
+                len(events) * 4.0
+                + len(distinct) * 2.0
+                + (3.0 if in_corner else 0.0)
+                + math.log1p(len(near))
+            )
+            if best is None or score > best[0]:
+                best = (score, near)
+
+        if best is not None:
+            near = best[1]
+            anchors[side] = (
+                statistics.median(pt[0] for pt in near),
+                statistics.median(pt[1] for pt in near),
+            )
+    return anchors
 
 
 def classify_orientation(
@@ -740,6 +844,7 @@ def build_boardcast_from_records(
     leave_grace_frames: int = 2,
     canonical_ids: bool = True,
     auto_prior: bool = True,
+    auto_graveyard: bool = True,
     homepage: str = PALWORLD_DEFAULT_HOMEPAGE,
 ) -> dict[str, Any]:
     """Convert ``tabletopcv infer --board-graph`` frame records into ``PalworldBoardcastV1``."""
@@ -748,6 +853,11 @@ def build_boardcast_from_records(
     resolved_split = detect_table_split(records) if split == "auto" else split
     effective_grace = leave_grace_frames if (len(records) >= 4 and leave_grace_frames > 0) else 0
     priors = _infer_side_priors(records, catalog, resolved_split, canonical_ids=canonical_ids)
+    grave_anchors = (
+        _infer_graveyard_anchors(records, catalog, resolved_split, canonical_ids=canonical_ids)
+        if auto_graveyard
+        else {"p1": None, "p2": None}
+    )
 
     frame_times: list[float] = []
     raw_frames: list[list[dict[str, Any]]] = []
@@ -846,6 +956,14 @@ def build_boardcast_from_records(
                         continue
 
             meta = _card_meta_dict(catalog, cid)
+            anchor = grave_anchors.get(side)
+            if (
+                anchor is not None
+                and meta["kind"] != "soul"
+                and zone != "graveyard"
+                and math.hypot(nx - anchor[0], ny - anchor[1]) <= _GRAVEYARD_CLUSTER_RADIUS
+            ):
+                zone = "graveyard"
             ident = catalog.identity_of(cid) if cid in catalog else cid
             orient = classify_orientation(box, meta["kind"], quad)
             entries.append(
@@ -954,9 +1072,9 @@ def build_boardcast_from_records(
                     )
             else:
                 if prev["orientation"] != orient:
-                    if orient == "stand":
+                    if orient == "stand" and (card_entry["kind"] == "soul" or zone == "base"):
                         stood_by_side[side] += 1
-                    if card_entry["kind"] != "soul":
+                    if card_entry["kind"] != "soul" and zone == "base":
                         ev_doc: dict[str, Any] = {
                             "tSec": round(t_sec, 2),
                             "side": side,
@@ -996,7 +1114,7 @@ def build_boardcast_from_records(
             pals = [c for c in mine if c["kind"] == "pal" and c["zone"] == "base"]
             structs = [c for c in mine if c["kind"] == "structure" and c["zone"] == "base"]
             gears = [c for c in mine if c["kind"] == "gear" and c["zone"] == "base"]
-            souls = [c for c in mine if c["kind"] == "soul" or c["zone"] == "soul-area"]
+            souls = [c for c in mine if c["kind"] == "soul"]
             standing = sum(1 for c in souls if c["orientation"] == "stand")
             rested = len(souls) - standing
             soul_tuple = (len(souls), standing, rested)

@@ -1611,3 +1611,96 @@ def test_ingest_palworld_match_motion_gated_wires_exact_frame_times(tmp_path: Pa
     assert bc["source"]["durationSec"] == pytest.approx(stamped_recs[-1]["t"], abs=0.05)
 
 
+def test_horizontal_graveyard_zones_respect_180_degree_symmetry():
+    from cardvision.palworld.boardcast import classify_table_zone
+
+    # P1 (left player facing right): graveyard is bottom-left corner (before soul-area)
+    assert classify_table_zone(0.15, 0.78, split="horizontal") == ("p1", "graveyard")
+    assert classify_table_zone(0.12, 0.88, split="horizontal") == ("p1", "graveyard")
+    # P1 outer left flank above graveyard is soul-area; center-left is base
+    assert classify_table_zone(0.12, 0.40, split="horizontal") == ("p1", "soul-area")
+    assert classify_table_zone(0.35, 0.45, split="horizontal") == ("p1", "base")
+
+    # P2 (right player rotated 180° facing left): graveyard is top-right corner
+    assert classify_table_zone(0.69, 0.05, split="horizontal") == ("p2", "graveyard")
+    assert classify_table_zone(0.81, 0.06, split="horizontal") == ("p2", "graveyard")
+    # P2 outer right flank below graveyard is soul-area; center-right is base
+    assert classify_table_zone(0.88, 0.60, split="horizontal") == ("p2", "soul-area")
+    assert classify_table_zone(0.62, 0.48, split="horizontal") == ("p2", "base")
+
+
+def test_auto_graveyard_anchor_routes_discarded_pals_out_of_play():
+    from cardvision.palworld.boardcast import build_boardcast_from_records
+
+    sets, cards, printings = _sample_seeds()
+    doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    cat = parse_catalog(doc, source="test-auto-graveyard.json")
+
+    # Vertical layout where P1's graveyard sits at (0.74, 0.76) — slightly inside DEFAULT_ZONES's x>=0.80 —
+    # and P2's graveyard sits at (0.25, 0.30) — slightly inside DEFAULT_ZONES's x<=0.20.
+    # Multiple distinct cards cycle through both piles while real Base Pals sit in center slots.
+    p1_grave_cycle = ["EBP01-011", "EBP01-015", "EBP01-025"]
+    p2_grave_cycle = ["EBP01-015", "EBP01-011", "EBP01-025"]
+    records = []
+    for i in range(15):
+        p1_g = p1_grave_cycle[i % len(p1_grave_cycle)]
+        p2_g = p2_grave_cycle[i % len(p2_grave_cycle)]
+        records.append(
+            {
+                "t": float(i * 6),
+                "analysisW": 1000,
+                "analysisH": 1000,
+                "boardGraph": {
+                    "tracks": [
+                        # Real in-play P1 Base Pal in center
+                        {
+                            "trackId": "P1_BASE",
+                            "state": "VISIBLE",
+                            "box": [420, 560, 70, 100],
+                            "lockedCardId": "EBP01-011",
+                            "lockConfidence": 0.92,
+                        },
+                        # Discarded P1 Pal sitting on P1's shifted graveyard pile (0.74, 0.76)
+                        {
+                            "trackId": f"P1_GRAVE_{i % 3}",
+                            "state": "VISIBLE",
+                            "box": [705, 710, 70, 100],
+                            "lockedCardId": p1_g,
+                            "lockConfidence": 0.90,
+                        },
+                        # Real in-play P2 Base Pal in center
+                        {
+                            "trackId": "P2_BASE",
+                            "state": "VISIBLE",
+                            "box": [480, 300, 70, 100],
+                            "lockedCardId": "EBP01-025",
+                            "lockConfidence": 0.92,
+                        },
+                        # Discarded P2 Pal sitting on P2's shifted graveyard pile (0.25, 0.30)
+                        {
+                            "trackId": f"P2_GRAVE_{i % 3}",
+                            "state": "VISIBLE",
+                            "box": [215, 250, 70, 100],
+                            "lockedCardId": p2_g,
+                            "lockConfidence": 0.90,
+                        },
+                    ],
+                },
+            }
+        )
+
+    bc = build_boardcast_from_records(records, cat, split="vertical", leave_grace_frames=0)
+    assert len(bc["turns"]) >= 1
+    for turn in bc["turns"]:
+        # Only the 1 real Base Pal is in play on each side — NEVER the graveyard pile card!
+        assert [p["cardId"] for p in turn["p1"]["pals"]] == ["EBP01-011"]
+        assert [p["cardId"] for p in turn["p2"]["pals"]] == ["EBP01-025"]
+        # Discarded cards are captured in graveyardSeen / graveyardTop instead.
+        assert turn["p1"]["graveyardTop"] is not None
+        assert turn["p2"]["graveyardTop"] is not None
+    # Non-soul cards in graveyard must never inflate Soul counts.
+    assert bc["turns"][-1]["p1"]["souls"]["total"] == 0
+    assert bc["turns"][-1]["p2"]["souls"]["total"] == 0
+
+
+
