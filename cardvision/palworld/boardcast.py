@@ -162,10 +162,19 @@ def _axis_bimodal_score(values: list[float]) -> float:
     low = sum(1 for v in values if v < 0.42) / n
     high = sum(1 for v in values if v > 0.58) / n
     ext = low + high
-    bal_half = 2.0 * min(sum(1 for v in values if v < 0.5) / n, sum(1 for v in values if v >= 0.5) / n)
+    lo_vals = [v for v in values if v < 0.5]
+    hi_vals = [v for v in values if v >= 0.5]
+    p_lo = len(lo_vals) / n
+    p_hi = len(hi_vals) / n
+    bal_half = 2.0 * min(p_lo, p_hi)
     bal_ext = 2.0 * min(low, high)
-    std = statistics.pstdev(values)
-    return 0.45 * (ext * bal_half) + 0.35 * bal_ext + 0.20 * min(1.0, std / 0.30)
+    var = statistics.pvariance(values)
+    if lo_vals and hi_vals and var > 1e-6:
+        gap = statistics.mean(hi_vals) - statistics.mean(lo_vals)
+        sep = min(1.0, (p_lo * p_hi * gap * gap) / var)
+    else:
+        sep = 0.0
+    return 0.35 * (ext * sep) + 0.35 * (ext * bal_half) + 0.30 * bal_ext
 
 
 def detect_table_split(records: list[dict[str, Any]]) -> Literal["vertical", "horizontal"]:

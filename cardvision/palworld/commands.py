@@ -17,7 +17,10 @@
                                   [--youtube-id ID] [--title TITLE] [--p1 NAME] [--p2 NAME]
                                   [--split auto|vertical|horizontal] [--min-turn-gap SECONDS] [--json]
     tabletopcv palworld ingest SOURCE --release R.json --out boardcast.json
-                               [--spatial S.json] [--every 8] [--split auto|vertical|horizontal]
+                               [--spatial S.json] [--every 8] [--motion-gated]
+                               [--dense-every 1.5] [--change-thresh 6.0] [--settle-thresh 12.0]
+                               [--max-gap 12.0] [--perspective "X1,Y1;X2,Y2;X3,Y3;X4,Y4"]
+                               [--split auto|vertical|horizontal]
                                [--exclude-rect X,Y,W,H] [--title TITLE] [--event TEXT]
                                [--p1 NAME] [--p2 NAME] [--id SLUG] [--youtube-id ID]
                                [--workdir DIR] [--json]
@@ -141,6 +144,45 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     ing.add_argument("--out", required=True, type=Path, metavar="FILE", help="output boardcast.json path")
     ing.add_argument("--spatial", type=Path, metavar="S.json", help="optional spatial.json (auto-detected beside release.json if omitted)")
     ing.add_argument("--every", type=float, default=8.0, metavar="SECONDS", help="frame sampling cadence in seconds (default: 8)")
+    ing.add_argument(
+        "--motion-gated",
+        action="store_true",
+        help="sample video densely via OpenCV, skipping active hand motion and keeping settled board changes",
+    )
+    ing.add_argument(
+        "--dense-every",
+        type=float,
+        default=1.5,
+        metavar="SECONDS",
+        help="with --motion-gated, dense probe interval in seconds (default: 1.5)",
+    )
+    ing.add_argument(
+        "--change-thresh",
+        type=float,
+        default=6.0,
+        metavar="MAE",
+        help="with --motion-gated, minimum grayscale MAE vs last kept frame to emit a new keyframe (default: 6.0)",
+    )
+    ing.add_argument(
+        "--settle-thresh",
+        type=float,
+        default=12.0,
+        metavar="MAE",
+        help="with --motion-gated, maximum grayscale MAE vs previous dense sample to consider settled (default: 12.0)",
+    )
+    ing.add_argument(
+        "--max-gap",
+        type=float,
+        default=12.0,
+        metavar="SECONDS",
+        help="with --motion-gated, maximum seconds between kept keyframes (default: 12.0)",
+    )
+    ing.add_argument(
+        "--perspective",
+        default=None,
+        metavar="X1,Y1;X2,Y2;X3,Y3;X4,Y4",
+        help="optional 4-corner playmat quad (TL;TR;BR;BL, normalized 0..1 or pixel coords) to perspective-warp",
+    )
     ing.add_argument(
         "--split",
         choices=("auto", "vertical", "horizontal"),
@@ -377,6 +419,12 @@ def run(args: argparse.Namespace) -> int:
                 p2_label=args.p2,
                 workdir=args.workdir,
                 min_turn_gap_sec=args.min_turn_gap,
+                motion_gated=args.motion_gated,
+                dense_every=args.dense_every,
+                change_thresh=args.change_thresh,
+                settle_thresh=args.settle_thresh,
+                max_gap_sec=args.max_gap,
+                perspective=args.perspective,
             )
         except Exception as exc:
             print(f"tabletopcv palworld ingest: {exc}", file=sys.stderr)

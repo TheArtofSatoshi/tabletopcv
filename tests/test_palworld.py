@@ -709,6 +709,26 @@ def test_detect_table_split_horizontal_and_vertical():
     )
     assert detect_table_split(horizontal_records) == "horizontal"
 
+    # Side-by-side table where both players span full vertical height (y=0.08..0.92)
+    # with an empty vertical midline around x=0.5 (tests Otsu bimodality vs uniform Y spread).
+    full_height_horizontal = _scene(
+        [
+            (0.20, 0.10),
+            (0.32, 0.25),
+            (0.18, 0.42),
+            (0.35, 0.58),
+            (0.22, 0.75),
+            (0.16, 0.90),
+            (0.68, 0.10),
+            (0.84, 0.26),
+            (0.66, 0.44),
+            (0.70, 0.60),
+            (0.68, 0.76),
+            (0.66, 0.90),
+        ]
+    )
+    assert detect_table_split(full_height_horizontal) == "horizontal"
+
     # Top-bottom table (P2 top vs P1 bottom, cards spread horizontally across x=0.5).
     vertical_records = _scene(
         [
@@ -749,14 +769,19 @@ def test_ingest_youtube_id_parser_and_cli_registration(tmp_path: Path, capsys: p
     assert extract_youtube_id("https://example.com/watch?v=CwfKePkDAHA") is None
     assert extract_youtube_id("https://www.youtube.com/watch?v=too_short") is None
 
-    # Timestamp stamping helper writes idx * every cleanly.
+    # Timestamp stamping helper writes midpoint (idx + 0.5) * every by default, and idx * every with midpoint=False.
     raw = tmp_path / "infer-raw.jsonl"
     stamped = tmp_path / "infer.jsonl"
     raw.write_text('{"frame":0}\n{"frame":1}\n{"frame":2}\n', encoding="utf-8")
     count = stamp_infer_timestamps(raw, stamped, every=8.0)
     assert count == 3
     recs = [json.loads(line) for line in stamped.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert [r["t"] for r in recs] == [0.0, 8.0, 16.0]
+    assert [r["t"] for r in recs] == [4.0, 12.0, 20.0]
+
+    count_no_mid = stamp_infer_timestamps(raw, stamped, every=8.0, midpoint=False)
+    assert count_no_mid == 3
+    recs_no_mid = [json.loads(line) for line in stamped.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["t"] for r in recs_no_mid] == [0.0, 8.0, 16.0]
 
     # Verify `_run_infer_bidirectional` passes `--top-k 5` for 2-pass color/pool rescoring.
     captured_cmds: list[list[str]] = []
@@ -785,6 +810,12 @@ def test_ingest_youtube_id_parser_and_cli_registration(tmp_path: Path, capsys: p
     assert "--split" in help_text
     assert "--exclude-rect" in help_text
     assert "--workdir" in help_text
+    assert "--motion-gated" in help_text
+    assert "--dense-every" in help_text
+    assert "--change-thresh" in help_text
+    assert "--settle-thresh" in help_text
+    assert "--max-gap" in help_text
+    assert "--perspective" in help_text
     assert "default: 20" in help_text
 
     with pytest.raises(SystemExit) as excinfo2:
@@ -1269,5 +1300,314 @@ def test_boardcast_compact_step_encoding():
     rest_step = next(s for s in steps if s["tSec"] == 5.0)
     assert "p2" not in rest_step
     assert "p1" in rest_step and rest_step["p1"]["pals"][0]["orientation"] == "rest"
+
+
+def test_stamp_infer_timestamps_midpoint_and_exact_frame_times(tmp_path: Path):
+    from cardvision.palworld.ingest import stamp_infer_timestamps
+
+    raw = tmp_path / "infer-raw.jsonl"
+    stamped = tmp_path / "infer.jsonl"
+    records = [
+        {
+            "source": "/tmp/run/frames/f_0001.jpg",
+            "frame": "f_0001.jpg",
+            "t": 0.0,
+            "boardGraph": {"frameIndex": 0, "tSec": 0.0, "tracks": []},
+        },
+        {
+            "source": "/tmp/run/frames/f_0002.jpg",
+            "t": 0.0,
+            "boardGraph": {"frameIndex": 1, "tSec": 0.0, "tracks": []},
+        },
+        {"image": "/other/dir/f_0003.jpg", "t": 0.0},
+        {"path": "nested/f_0004.jpg", "t": 0.0},
+        {"frame": "f_unmatched.jpg", "t": 0.0},
+    ]
+    raw.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    # Midpoint interval stamping by default: (idx + 0.5) * 6.0
+    assert stamp_infer_timestamps(raw, stamped, every=6.0) == 5
+    mid_recs = [json.loads(line) for line in stamped.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["t"] for r in mid_recs] == [3.0, 9.0, 15.0, 21.0, 27.0]
+    assert mid_recs[0]["boardGraph"]["tSec"] == 3.0
+
+    # Exact frame_times lookup matches via frame/source/image/path, falling back to midpoint for unmatched records.
+    frame_times = {
+        "f_0001.jpg": 0.0,
+        "f_0002.jpg": 7.5123,
+        "/anywhere/f_0003.jpg": 19.5,
+        "f_0004.jpg": 31.25,
+    }
+    assert stamp_infer_timestamps(raw, stamped, every=6.0, frame_times=frame_times) == 5
+    exact_recs = [json.loads(line) for line in stamped.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["t"] for r in exact_recs] == [0.0, 7.512, 19.5, 31.25, 27.0]
+    assert exact_recs[1]["boardGraph"]["tSec"] == 7.512
+
+
+def test_extract_frames_motion_gated_skips_hand_keeps_settled_changes(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    from cardvision.palworld.ingest import _extract_frames_motion_gated
+
+    video_path = tmp_path / "synthetic_match.avi"
+    fps = 10.0
+    width, height = 320, 180
+    fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+    writer = cv2.VideoWriter(str(video_path), fourcc, fps, (width, height))
+    assert writer.isOpened()
+
+    # Board A: dark gray mat with a bright card on the left.
+    board_a = np.full((height, width, 3), 30, dtype=np.uint8)
+    board_a[30:150, 20:110] = 220
+
+    # Hand spike frames: large rapidly moving bright overlays (high motion_mae > settle_thresh).
+    hand_1 = board_a.copy()
+    hand_1[10:170, 80:280] = 240
+    hand_2 = board_a.copy()
+    hand_2[10:170, 10:150] = 10
+    hand_2[10:170, 160:310] = 250
+
+    # Board B: settled new card placed on the right (change_mae vs Board A well above 6.0).
+    board_b = board_a.copy()
+    board_b[30:150, 180:290] = 230
+
+    # Timeline (20.0s total at 10 fps = 200 frames, sampled densely every 1.5s):
+    # - [0.0, 3.0): Board A (t=0.0 kept; t=1.5 static -> skipped)
+    # - [3.0, 4.0): hand_1 (t=3.0 high motion_mae vs Board A -> skipped)
+    # - [4.0, 5.0): hand_2 (t=4.5 high motion_mae vs hand_1 -> skipped)
+    # - [5.0, 20.0): Board B (t=6.0 settling vs hand_2 -> skipped; t=7.5 settled & changed -> kept;
+    #                t=9.0..15.0 static -> skipped; t=16.5 hits max_gap_sec=9.0 -> kept)
+    for idx in range(200):
+        t = idx / fps
+        if t < 3.0:
+            frame = board_a
+        elif t < 4.0:
+            frame = hand_1
+        elif t < 5.0:
+            frame = hand_2
+        else:
+            frame = board_b
+        writer.write(frame)
+    writer.release()
+
+    frames_dir = tmp_path / "frames_motion"
+    frames, frame_times = _extract_frames_motion_gated(
+        video_path,
+        frames_dir,
+        dense_every=1.5,
+        change_thresh=6.0,
+        settle_thresh=12.0,
+        max_gap_sec=9.0,
+    )
+
+    assert len(frames) == 3
+    assert [p.name for p in frames] == ["f_0001.jpg", "f_0002.jpg", "f_0003.jpg"]
+    times = [frame_times[p.name] for p in frames]
+    # First frame at ~0.0, hand frames at 3.0 and 4.5 skipped, settled Board B kept at ~7.5, max-gap heartbeat at ~16.5.
+    assert times[0] == pytest.approx(0.0, abs=0.15)
+    assert not any(2.5 <= t <= 5.5 for t in times)
+    assert times[1] == pytest.approx(7.5, abs=0.2)
+    assert times[2] == pytest.approx(16.5, abs=0.2)
+
+    ft_json_path = frames_dir / "frame_times.json"
+    assert ft_json_path.is_file()
+    assert json.loads(ft_json_path.read_text(encoding="utf-8")) == frame_times
+
+    # Verify optional perspective warp works seamlessly inside motion-gated extraction.
+    warped_dir = tmp_path / "frames_warped"
+    w_frames, w_times = _extract_frames_motion_gated(
+        video_path,
+        warped_dir,
+        dense_every=1.5,
+        change_thresh=6.0,
+        settle_thresh=12.0,
+        max_gap_sec=9.0,
+        perspective="0.05,0.05;0.95,0.05;0.95,0.95;0.05,0.95",
+    )
+    assert len(w_frames) >= 2
+    assert set(w_times.keys()) == {p.name for p in w_frames}
+    warped_img = cv2.imread(str(w_frames[0]))
+    assert warped_img is not None
+    assert warped_img.shape[:2] == (720, 1280)
+
+
+def test_parse_perspective_quad_and_warp_frame_perspective():
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from cardvision.palworld.ingest import parse_perspective_quad, warp_frame_perspective
+
+    # Normalized 0..1 coordinates
+    q_norm = parse_perspective_quad("0.1,0.2;0.9,0.2;0.95,0.8;0.05,0.8", 1000, 500)
+    assert q_norm.shape == (4, 2)
+    assert q_norm.dtype == np.float32
+    assert np.allclose(q_norm, [[100, 100], [900, 100], [950, 400], [50, 400]])
+
+    # Pixel coordinates
+    q_px = parse_perspective_quad("128,72;1152,72;1152,648;128,648", 1280, 720)
+    assert np.allclose(q_px, [[128, 72], [1152, 72], [1152, 648], [128, 648]])
+
+    # Warp a 16:9 inset region and verify corner colors land at the warped corners with 1280x720 output.
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    img[72:360, 128:640] = (10, 20, 240)    # TL -> Red (BGR)
+    img[72:360, 640:1152] = (10, 240, 20)   # TR -> Green
+    img[360:648, 640:1152] = (240, 20, 10)  # BR -> Blue
+    img[360:648, 128:640] = (240, 240, 10)  # BL -> Cyan
+
+    warped = warp_frame_perspective(img, q_px)
+    assert warped.shape == (720, 1280, 3)
+    assert warped[20, 20, 2] > 200 and warped[20, 20, 0] < 40       # TL red
+    assert warped[20, 1259, 1] > 200 and warped[20, 1259, 2] < 40   # TR green
+    assert warped[699, 1259, 0] > 200 and warped[699, 1259, 2] < 40  # BR blue
+    assert warped[699, 20, 0] > 200 and warped[699, 20, 1] > 200    # BL cyan
+
+    # Explicit out_size and 4:3 aspect-preserving default output.
+    warped_small = warp_frame_perspective(img, q_px, out_size=(640, 360))
+    assert warped_small.shape == (360, 640, 3)
+
+    q_4x3 = parse_perspective_quad("100,100;500,100;500,400;100,400", 1280, 720)
+    warped_4x3 = warp_frame_perspective(img, q_4x3)
+    assert warped_4x3.shape == (960, 1280, 3)
+
+    # Validation errors
+    for bad_spec in (
+        "",
+        "0.1,0.1;0.9,0.1;0.9,0.9",                          # only 3 corners
+        "0.1,0.1;0.9,0.1;0.9,0.9;0.1,0.9;0.5,0.5",          # 5 corners
+        "0.1;0.9,0.1;0.9,0.9;0.1,0.9",                      # missing y
+        "abc,0.1;0.9,0.1;0.9,0.9;0.1,0.9",                  # non-numeric
+        "nan,0.1;0.9,0.1;0.9,0.9;0.1,0.9",                  # non-finite
+        "-0.1,0.1;0.9,0.1;0.9,0.9;0.1,0.9",                 # negative / out-of-bounds
+        "10,10;1300,10;1200,700;10,700",                    # exceeds frame width
+        "0.1,0.1;0.4,0.1;0.7,0.1;0.9,0.1",                  # collinear / zero-area
+        "0.1,0.1;0.9,0.9;0.9,0.1;0.1,0.9",                  # bow-tie self-intersecting
+    ):
+        with pytest.raises(ValueError):
+            parse_perspective_quad(bad_spec, 1280, 720)
+
+    with pytest.raises(ValueError):
+        parse_perspective_quad("0.1,0.1;0.9,0.1;0.9,0.9;0.1,0.9", 0, 720)
+
+
+def test_ingest_cli_motion_gated_and_perspective_args():
+    parser = cli.build_parser()
+
+    defaults = parser.parse_args(
+        ["palworld", "ingest", "match.mp4", "--release", "release.json", "--out", "boardcast.json"]
+    )
+    assert defaults.palworld_action == "ingest"
+    assert defaults.motion_gated is False
+    assert defaults.dense_every == 1.5
+    assert defaults.change_thresh == 6.0
+    assert defaults.settle_thresh == 12.0
+    assert defaults.max_gap == 12.0
+    assert defaults.perspective is None
+
+    custom = parser.parse_args(
+        [
+            "palworld",
+            "ingest",
+            "match.mp4",
+            "--release",
+            "release.json",
+            "--out",
+            "boardcast.json",
+            "--motion-gated",
+            "--dense-every",
+            "2.0",
+            "--change-thresh",
+            "5.5",
+            "--settle-thresh",
+            "10.0",
+            "--max-gap",
+            "15.0",
+            "--perspective",
+            "0.05,0.05;0.95,0.05;0.95,0.95;0.05,0.95",
+        ]
+    )
+    assert custom.motion_gated is True
+    assert custom.dense_every == 2.0
+    assert custom.change_thresh == 5.5
+    assert custom.settle_thresh == 10.0
+    assert custom.max_gap == 15.0
+    assert custom.perspective == "0.05,0.05;0.95,0.05;0.95,0.95;0.05,0.95"
+
+
+def test_ingest_palworld_match_motion_gated_wires_exact_frame_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    from cardvision.palworld import ingest as ingest_mod
+
+    sets, cards, printings = _sample_seeds()
+    cat_doc, _ = build_palworld_catalog_document(sets, cards, printings, region="all")
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text(json.dumps(cat_doc), encoding="utf-8")
+    release_path = tmp_path / "release.json"
+    release_path.write_text(json.dumps({"catalog": {"path": "catalog.json"}}), encoding="utf-8")
+
+    # Build a short 10s synthetic video with Board A (0..3s) -> Board B (3..10s).
+    video_path = tmp_path / "match.avi"
+    fps = 10.0
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"MJPG"), fps, (320, 180))
+    assert writer.isOpened()
+    board_a = np.full((180, 320, 3), 25, dtype=np.uint8)
+    board_b = board_a.copy()
+    board_b[20:160, 120:300] = 235
+    for idx in range(100):
+        writer.write(board_a if idx < 30 else board_b)
+    writer.release()
+
+    def _fake_infer(frames_dir: Path, _release: Path, raw_jsonl_path: Path, **_kwargs) -> Path:
+        extracted = sorted(frames_dir.glob("f_*.jpg"))
+        lines: list[str] = []
+        for f_idx, fpath in enumerate(extracted):
+            rec = {
+                "source": str(fpath),
+                "frame": fpath.name,
+                "t": 0.0,
+                "analysisW": 1000,
+                "analysisH": 1000,
+                "boardGraph": {
+                    "frameIndex": f_idx,
+                    "tSec": 0.0,
+                    "tracks": [
+                        {
+                            "trackId": "T1",
+                            "state": "VISIBLE",
+                            "box": [300, 600, 80, 110],
+                            "lockedCardId": "EBP01-011",
+                        }
+                    ],
+                },
+            }
+            lines.append(json.dumps(rec))
+        raw_jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return raw_jsonl_path
+
+    monkeypatch.setattr(ingest_mod, "_run_infer_bidirectional", _fake_infer)
+
+    workdir = tmp_path / "work"
+    out_path = tmp_path / "boardcast.json"
+    summary = ingest_mod.ingest_palworld_match(
+        str(video_path),
+        release_path,
+        out_path,
+        workdir=workdir,
+        motion_gated=True,
+        dense_every=1.5,
+        change_thresh=6.0,
+        settle_thresh=12.0,
+        max_gap_sec=12.0,
+    )
+    assert summary.frames >= 2
+    saved_times = json.loads((workdir / "frames" / "frame_times.json").read_text(encoding="utf-8"))
+    stamped_recs = [
+        json.loads(line) for line in (workdir / "infer.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert [r["t"] for r in stamped_recs] == [saved_times[r["frame"]] for r in stamped_recs]
+    bc = json.loads(out_path.read_text(encoding="utf-8"))
+    assert bc["source"]["durationSec"] == pytest.approx(stamped_recs[-1]["t"], abs=0.05)
 
 
