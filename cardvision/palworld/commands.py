@@ -216,6 +216,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="SPEC",
         help="optional Life keyframes (e.g. 'p1:180=8,p2:240=6' or path to JSON file)",
     )
+    ing.add_argument(
+        "--cookies",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="optional Netscape cookies.txt file passed to yt-dlp for authorized YouTube downloads",
+    )
     ing.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
 
 
@@ -439,6 +446,7 @@ def run(args: argparse.Namespace) -> int:
                 settle_thresh=args.settle_thresh,
                 max_gap_sec=args.max_gap,
                 perspective=args.perspective,
+                cookies_path=args.cookies,
             )
         except Exception as exc:
             print(f"tabletopcv palworld ingest: {exc}", file=sys.stderr)

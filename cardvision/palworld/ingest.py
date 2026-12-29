@@ -106,7 +106,13 @@ def _resolve_release_assets(release_path: Path, spatial_path: Path | None) -> tu
     return catalog_path, resolved_spatial
 
 
-def _download_youtube_video(url: str, yt_id: str, workdir: Path) -> Path:
+def _download_youtube_video(
+    url: str,
+    yt_id: str,
+    workdir: Path,
+    *,
+    cookies_path: Path | None = None,
+) -> Path:
     yt_dlp = shutil.which("yt-dlp")
     if not yt_dlp:
         raise FileNotFoundError(
@@ -117,16 +123,27 @@ def _download_youtube_video(url: str, yt_id: str, workdir: Path) -> Path:
     cmd = [
         yt_dlp,
         "--no-playlist",
-        "-f",
-        "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
-        "--merge-output-format",
-        "mp4",
-        "-o",
-        out_tmpl,
-        "--print",
-        "after_move:filepath",
-        url,
     ]
+    if shutil.which("node"):
+        cmd.extend(["--js-runtimes", "node"])
+    if cookies_path is not None:
+        resolved_cookies = cookies_path.expanduser().resolve()
+        if not resolved_cookies.is_file():
+            raise FileNotFoundError(f"cookies file not found: {resolved_cookies}")
+        cmd.extend(["--cookies", str(resolved_cookies)])
+    cmd.extend(
+        [
+            "-f",
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            out_tmpl,
+            "--print",
+            "after_move:filepath",
+            url,
+        ]
+    )
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
@@ -572,6 +589,7 @@ def ingest_palworld_match(
     settle_thresh: float = 12.0,
     max_gap_sec: float = 12.0,
     perspective: str | None = None,
+    cookies_path: Path | None = None,
 ) -> PalworldIngestSummary:
     """Ingest a YouTube URL, local video, or frame directory into a compact ``PalworldBoardcastV1`` JSON."""
     if split not in ("auto", "vertical", "horizontal"):
@@ -621,7 +639,12 @@ def ingest_palworld_match(
             return None
 
         if detected_yt_id is not None:
-            video_path = _download_youtube_video(source, detected_yt_id, work_root)
+            video_path = _download_youtube_video(
+                source,
+                detected_yt_id,
+                work_root,
+                cookies_path=cookies_path,
+            )
             frames_dir = work_root / "frames"
             frame_times = _extract_video(video_path, frames_dir)
         else:
