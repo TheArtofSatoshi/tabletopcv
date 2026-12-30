@@ -1360,6 +1360,427 @@ body {
   flex: 0 0 auto;
 }
 
+/* --- 6. OBS Studio WebSocket & Scene Collection Panel --- */
+.obs-live-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.obs-state-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-state-pill.is-rec {
+  border-color: rgba(229, 72, 77, 0.5);
+  background: rgba(229, 72, 77, 0.14);
+  color: var(--text);
+}
+
+.obs-state-pill.is-live {
+  border-color: rgba(76, 195, 138, 0.45);
+  background: rgba(76, 195, 138, 0.14);
+  color: var(--text);
+}
+
+.obs-state-pill.is-replay {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(96, 165, 250, 0.14);
+  color: var(--text);
+}
+
+.obs-ws-connect-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.85fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.obs-ws-url-input,
+.obs-ws-pass-input {
+  min-inline-size: 0;
+  inline-size: 100%;
+}
+
+.obs-ws-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.obs-ws-action-btns {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.obs-scenes-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.obs-scenes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.obs-scene-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.obs-scene-pill {
+  min-block-size: 28px;
+  padding: 4px 10px;
+  border-radius: var(--radius-tag);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.obs-scene-pill:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.obs-scene-pill.is-active {
+  background: var(--surface-3);
+  border-color: var(--border-focus);
+  color: var(--text);
+  box-shadow: var(--top-highlight);
+}
+
+.obs-export-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-block-start: 10px;
+  border-block-start: 1px solid var(--border);
+}
+
+.obs-res-select {
+  flex: 0 0 auto;
+}
+
+.obs-scene-dl-btn {
+  flex: 1 1 200px;
+}
+
+/* --- Collapsible <details> Panels (Modern Web Guidance) --- */
+.panel-collapsible {
+  padding: 0;
+  gap: 0;
+}
+
+.panel-details {
+  display: block;
+}
+
+.panel-summary {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 16px;
+  cursor: pointer;
+  user-select: none;
+  border-radius: var(--radius-panel);
+  transition: background-color var(--t-fast) var(--ease);
+}
+
+.panel-summary::-webkit-details-marker {
+  display: none;
+}
+
+.panel-summary:hover {
+  background: var(--surface-2);
+}
+
+.panel-summary-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.panel-summary-title {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--text);
+}
+
+.disclosure-chevron {
+  rotate: -90deg;
+  transition: rotate var(--t-fast) var(--ease);
+}
+
+.panel-details[open] > .panel-summary .disclosure-chevron {
+  rotate: 0deg;
+}
+
+.panel-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 16px 16px;
+}
+
+.cal-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* --- OBS Custom Browser Dock Mode (?dock=1) & Narrow Viewports (340-420px) --- */
+body.is-dock {
+  overflow-x: clip;
+}
+
+body.is-dock .app {
+  max-inline-size: 100%;
+  padding: 8px;
+  gap: 8px;
+}
+
+body.is-dock .topbar {
+  padding: 8px 10px;
+  min-block-size: 40px;
+  border-radius: var(--radius-card);
+  gap: 8px;
+}
+
+body.is-dock .topbar-sep,
+body.is-dock .brand-sub,
+body.is-dock .dock-hide,
+body.is-dock .hotkey-bar {
+  display: none;
+}
+
+body.is-dock .deck-grid {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+body.is-dock .deck-column {
+  gap: 8px;
+}
+
+body.is-dock .panel {
+  padding: 10px;
+  gap: 8px;
+  border-radius: var(--radius-card);
+}
+
+body.is-dock .panel-collapsible {
+  padding: 0;
+  gap: 0;
+}
+
+body.is-dock .panel-summary {
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+}
+
+body.is-dock .panel-details-body {
+  padding: 0 10px 10px;
+  gap: 8px;
+}
+
+body.is-dock .spotlight-split {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+body.is-dock .card-results-list {
+  max-block-size: 156px;
+}
+
+body.is-dock .on-air-art {
+  inline-size: 56px;
+}
+
+body.is-dock .players-grid {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+body.is-dock .player-card {
+  padding: 10px;
+  gap: 8px;
+}
+
+body.is-dock .deck-color-picker {
+  display: none;
+}
+
+body.is-dock .obs-ws-connect-row {
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+body.is-dock .obs-ws-connect-row .btn {
+  inline-size: 100%;
+}
+
+body.is-dock .obs-export-row {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+body.is-dock .obs-scene-dl-btn {
+  flex: 1 1 auto;
+  inline-size: 100%;
+}
+
+body.is-dock .url-row {
+  grid-template-columns: 1fr auto;
+}
+
+body.is-dock .url-row-label {
+  grid-column: 1 / -1;
+}
+
+body.is-dock .url-row a.mini-btn {
+  grid-column: 1 / -1;
+}
+
+body.is-dock .cal-lower-grid {
+  grid-template-columns: 1fr;
+}
+
+body.is-dock .session-log-list {
+  max-block-size: 148px;
+}
+
+@media (max-width: 480px) {
+  body {
+    overflow-x: clip;
+  }
+
+  .app {
+    padding: 8px;
+    gap: 8px;
+  }
+
+  .topbar {
+    padding: 8px 10px;
+    border-radius: var(--radius-card);
+  }
+
+  .topbar-sep,
+  .brand-sub,
+  .hotkey-bar {
+    display: none;
+  }
+
+  .deck-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .deck-column {
+    gap: 8px;
+  }
+
+  .panel {
+    padding: 10px;
+    gap: 8px;
+    border-radius: var(--radius-card);
+  }
+
+  .panel-collapsible {
+    padding: 0;
+    gap: 0;
+  }
+
+  .panel-summary {
+    padding: 10px 12px;
+    border-radius: var(--radius-card);
+  }
+
+  .panel-details-body {
+    padding: 0 10px 10px;
+    gap: 8px;
+  }
+
+  .spotlight-split,
+  .players-grid,
+  .cal-lower-grid,
+  .obs-ws-connect-row {
+    grid-template-columns: 1fr;
+  }
+
+  .obs-ws-connect-row .btn,
+  .obs-scene-dl-btn {
+    inline-size: 100%;
+    flex: 1 1 auto;
+  }
+
+  .obs-export-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .url-row {
+    grid-template-columns: 1fr auto;
+  }
+
+  .url-row-label {
+    grid-column: 1 / -1;
+  }
+
+  .url-row a.mini-btn {
+    grid-column: 1 / -1;
+  }
+
+  .counter-row {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .callout-row {
+    flex-wrap: wrap;
+  }
+
+  .callout-row .btn {
+    inline-size: 100%;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

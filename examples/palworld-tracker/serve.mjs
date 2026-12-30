@@ -4,14 +4,24 @@
 // Usage:
 //   node examples/palworld-tracker/serve.mjs --release ~/Downloads/palworld-tcg/release \
 //     --images ~/CascadeProjects/palworldcenter.com/public/images/cards \
-//     [--file match.mp4] [--boardcast boardcast.json] [--port 8766]
+//     [--file match.mp4] [--boardcast boardcast.json] [--obs-text-dir ./obs-text] [--port 8766]
 
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+
+import { buildObsSceneCollection, OBS_SCENE_COLLECTION_FILENAME } from "./obs-scene.js";
 
 const trackerDir = fileURLToPath(new URL(".", import.meta.url));
 const repoRoot = resolve(trackerDir, "../..");
@@ -39,9 +49,15 @@ const MIME = {
 };
 
 function safeJoin(root, relPath) {
-  const clean = decodeURIComponent(relPath).replace(/^\/+/, "");
-  const full = resolve(root, clean);
-  if (!full.startsWith(resolve(root))) return null;
+  let clean;
+  try {
+    clean = decodeURIComponent(relPath).replace(/^\/+/, "");
+  } catch {
+    return null;
+  }
+  const rootAbs = resolve(root);
+  const full = resolve(rootAbs, clean);
+  if (full !== rootAbs && !full.startsWith(rootAbs + sep)) return null;
   return full;
 }
 
@@ -82,6 +98,20 @@ function sendFile(req, res, filePath, { coopCoep = true } = {}) {
   createReadStream(filePath).pipe(res);
 }
 
+const USAGE_TEXT = [
+  "Usage: node examples/palworld-tracker/serve.mjs [options]",
+  "",
+  "Options:",
+  "  --release DIR        Release directory containing models, bank, and catalog.json",
+  "  --images DIR         Directory of card art images for overlay & OBS spotlight output",
+  "  --file VIDEO         Local match video file to serve at /media",
+  "  --boardcast FILE     PalworldBoardcastV1 JSON file (may be repeated)",
+  "  --obs-only           Start OBS relay, Caster Deck, and Browser Source without --release",
+  "  --obs-text-dir DIR   Atomically write live OBS Text (.txt) & spotlight_card.png files to DIR",
+  "  --port PORT          Local HTTP port on 127.0.0.1 (default: 8766, 0 for ephemeral)",
+  "  -h, --help           Show this help text and exit",
+].join("\n");
+
 const { values } = parseArgs({
   options: {
     release: { type: "string" },
@@ -89,25 +119,154 @@ const { values } = parseArgs({
     file: { type: "string" },
     boardcast: { type: "string", multiple: true },
     "obs-only": { type: "boolean", default: false },
+    "obs-text-dir": { type: "string" },
     port: { type: "string", default: "8766" },
+    help: { type: "boolean", short: "h", default: false },
   },
 });
+
+if (values.help) {
+  console.log(USAGE_TEXT);
+  process.exit(0);
+}
 
 const boardcastInputs = (values.boardcast ?? []).map((f) => resolve(f)).filter((f) => existsSync(f));
 
 if (!values.release && boardcastInputs.length === 0 && !values["obs-only"]) {
-  console.error(
-    "Usage: node examples/palworld-tracker/serve.mjs [--release DIR] [--images DIR] [--file VIDEO] [--boardcast FILE.json ...] [--obs-only] [--port 8766]",
-  );
+  console.error(USAGE_TEXT);
   process.exit(2);
 }
 
 const releaseDir = values.release ? resolve(values.release) : null;
 const imagesDir = values.images ? resolve(values.images) : null;
 const mediaFile = values.file ? resolve(values.file) : null;
+const obsTextDir = values["obs-text-dir"] ? resolve(values["obs-text-dir"]) : null;
 const boardcastFile = boardcastInputs[0] ?? null;
 const parsedPort = Number.parseInt(values.port, 10);
 const port = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : 8766;
+
+// 1x1 transparent RGBA PNG fallback (68 bytes) so no binary media files are committed to git.
+const TRANSPARENT_PNG_1X1 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIAAAUAAeImBZsAAAAASUVORK5CYII=",
+  "base64",
+);
+let atomicWriteCounter = 0;
+
+function atomicWriteFile(dir, filename, data) {
+  atomicWriteCounter += 1;
+  const target = join(dir, filename);
+  const tmp = join(dir, `.${filename}.${process.pid}.${atomicWriteCounter}.tmp`);
+  if (Buffer.isBuffer(data)) {
+    writeFileSync(tmp, data);
+  } else {
+    writeFileSync(tmp, String(data), "utf-8");
+  }
+  renameSync(tmp, target);
+}
+
+function formatCardKind(kind) {
+  if (typeof kind !== "string" || !kind.trim()) return "";
+  const norm = kind.trim().toLowerCase();
+  return norm.charAt(0).toUpperCase() + norm.slice(1);
+}
+
+function formatSpotlightStats(card) {
+  if (!card || typeof card !== "object") return "";
+  const parts = [];
+  const kind = formatCardKind(card.kind);
+  if (kind) parts.push(kind);
+  if (typeof card.color === "string" && card.color.trim()) parts.push(card.color.trim());
+  if (typeof card.cost === "number" && Number.isFinite(card.cost)) parts.push(`Cost ${card.cost}`);
+  if (typeof card.power === "number" && Number.isFinite(card.power)) parts.push(`Power ${card.power}`);
+  if (typeof card.strike === "number" && Number.isFinite(card.strike)) parts.push(`Strike ${card.strike}`);
+  if (typeof card.durability === "number" && Number.isFinite(card.durability)) parts.push(`Durability ${card.durability}`);
+  return parts.join(" · ");
+}
+
+function resolveSpotlightImageBytes(card) {
+  if (!imagesDir || !card || typeof card !== "object") return TRANSPARENT_PNG_1X1;
+  const candidates = [];
+  if (typeof card.art === "string" && card.art.trim()) {
+    candidates.push(card.art.trim());
+  }
+  if (typeof card.id === "string" && card.id.trim()) {
+    candidates.push(`${card.id.trim()}.png`);
+  }
+  for (const rel of candidates) {
+    const full = safeJoin(imagesDir, rel);
+    if (full && existsSync(full) && statSync(full).isFile()) {
+      try {
+        return readFileSync(full);
+      } catch {
+        // Fall through to next candidate or transparent fallback.
+      }
+    }
+  }
+  return TRANSPARENT_PNG_1X1;
+}
+
+function writeObsTextFiles(state) {
+  if (!obsTextDir) return;
+  const board = state && typeof state.board === "object" && state.board ? state.board : {};
+  const p1 = board.p1 && typeof board.p1 === "object" ? board.p1 : {};
+  const p2 = board.p2 && typeof board.p2 === "object" ? board.p2 : {};
+
+  const p1Name = typeof p1.label === "string" && p1.label.trim() ? p1.label.trim() : "Player 1";
+  const p2Name = typeof p2.label === "string" && p2.label.trim() ? p2.label.trim() : "Player 2";
+  const p1Life = typeof p1.life === "number" && Number.isFinite(p1.life) ? Math.trunc(p1.life) : 10;
+  const p2Life = typeof p2.life === "number" && Number.isFinite(p2.life) ? Math.trunc(p2.life) : 10;
+  const p1SoulsStand = typeof p1.soulsStanding === "number" && Number.isFinite(p1.soulsStanding) ? Math.trunc(p1.soulsStanding) : 0;
+  const p1SoulsTotal = typeof p1.soulsTotal === "number" && Number.isFinite(p1.soulsTotal) ? Math.trunc(p1.soulsTotal) : p1SoulsStand;
+  const p2SoulsStand = typeof p2.soulsStanding === "number" && Number.isFinite(p2.soulsStanding) ? Math.trunc(p2.soulsStanding) : 0;
+  const p2SoulsTotal = typeof p2.soulsTotal === "number" && Number.isFinite(p2.soulsTotal) ? Math.trunc(p2.soulsTotal) : p2SoulsStand;
+  const p1Pals = typeof p1.pals === "number" && Number.isFinite(p1.pals) ? Math.trunc(p1.pals) : 0;
+  const p2Pals = typeof p2.pals === "number" && Number.isFinite(p2.pals) ? Math.trunc(p2.pals) : 0;
+  const p1Grave = typeof p1.grave === "number" && Number.isFinite(p1.grave) ? Math.trunc(p1.grave) : 0;
+  const p2Grave = typeof p2.grave === "number" && Number.isFinite(p2.grave) ? Math.trunc(p2.grave) : 0;
+
+  const turnNumber = state && typeof state.turnNumber === "number" && Number.isFinite(state.turnNumber)
+    ? Math.max(1, Math.trunc(state.turnNumber))
+    : 1;
+  const timeOfDay = state && state.timeOfDay === "night" ? "Night" : "Day";
+  const activePlayer = state && state.activePlayer === "p2" ? p2Name : p1Name;
+  const headline = state && typeof state.headline === "string" ? state.headline.trim() : "";
+
+  const hasSpotlight = Boolean(
+    state && !state.clearSpotlight && state.spotlight && typeof state.spotlight === "object" && state.spotlight.id,
+  );
+  const card = hasSpotlight ? state.spotlight : null;
+
+  const textEntries = [
+    ["p1_name.txt", p1Name],
+    ["p1_life.txt", String(p1Life)],
+    ["p1_souls.txt", `${p1SoulsStand}/${p1SoulsTotal}`],
+    ["p1_pals.txt", String(p1Pals)],
+    ["p1_grave.txt", String(p1Grave)],
+    ["p2_name.txt", p2Name],
+    ["p2_life.txt", String(p2Life)],
+    ["p2_souls.txt", `${p2SoulsStand}/${p2SoulsTotal}`],
+    ["p2_pals.txt", String(p2Pals)],
+    ["p2_grave.txt", String(p2Grave)],
+    ["turn.txt", `Turn ${turnNumber}`],
+    ["time_of_day.txt", timeOfDay],
+    ["active_player.txt", activePlayer],
+    ["headline.txt", headline],
+    ["spotlight_card_id.txt", card ? String(card.id) : ""],
+    ["spotlight_card_name.txt", card ? String(card.name || card.id) : ""],
+    ["spotlight_card_stats.txt", card ? formatSpotlightStats(card) : ""],
+    ["spotlight_card_rules.txt", card && typeof card.rulesText === "string" ? card.rulesText.trim() : ""],
+  ];
+
+  for (const [name, value] of textEntries) {
+    atomicWriteFile(obsTextDir, name, value);
+  }
+  atomicWriteFile(obsTextDir, "spotlight_card.png", card ? resolveSpotlightImageBytes(card) : TRANSPARENT_PNG_1X1);
+}
+
+if (obsTextDir) {
+  mkdirSync(obsTextDir, { recursive: true });
+  writeObsTextFiles(null);
+}
 
 // Build in-memory multi-match replay library index from all `--boardcast` files.
 const boardcastLibrary = [];
@@ -217,6 +376,7 @@ function handleObsStateEndpoint(req, res, url) {
           ok: true,
           seq: obsStateSeq,
           updatedAt: obsStateUpdatedAt,
+          obsTextDirEnabled: Boolean(obsTextDir),
           state: obsLatestState,
         });
         res.write(`event: state\ndata: ${envelope}\n\n`);
@@ -240,6 +400,7 @@ function handleObsStateEndpoint(req, res, url) {
       ok: true,
       seq: obsStateSeq,
       updatedAt: obsStateUpdatedAt,
+      obsTextDirEnabled: Boolean(obsTextDir),
       state: obsLatestState,
     });
     res.writeHead(200, {
@@ -284,10 +445,16 @@ function handleObsStateEndpoint(req, res, url) {
       obsStateSeq += 1;
       obsStateUpdatedAt = Date.now();
       obsLatestState = { ...parsed, updatedAt: parsed.updatedAt ?? obsStateUpdatedAt };
+      try {
+        writeObsTextFiles(obsLatestState);
+      } catch {
+        // Keep HTTP relay responsive even if disk write fails.
+      }
       const envelope = JSON.stringify({
         ok: true,
         seq: obsStateSeq,
         updatedAt: obsStateUpdatedAt,
+        obsTextDirEnabled: Boolean(obsTextDir),
         state: obsLatestState,
       });
       broadcastObsSse(envelope);
@@ -296,7 +463,14 @@ function handleObsStateEndpoint(req, res, url) {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
       });
-      res.end(JSON.stringify({ ok: true, seq: obsStateSeq, updatedAt: obsStateUpdatedAt }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          seq: obsStateSeq,
+          updatedAt: obsStateUpdatedAt,
+          obsTextDirEnabled: Boolean(obsTextDir),
+        }),
+      );
     });
     return;
   }
@@ -304,11 +478,43 @@ function handleObsStateEndpoint(req, res, url) {
   res.end(JSON.stringify({ ok: false, error: "Method not allowed" }));
 }
 
+let boundPort = port;
+
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+  const hostHeader = typeof req.headers.host === "string" && req.headers.host.trim()
+    ? req.headers.host.trim()
+    : `127.0.0.1:${boundPort}`;
+  const reqOrigin = `http://${hostHeader}`;
+  const url = new URL(req.url ?? "/", reqOrigin);
   const p = url.pathname;
   if (p === "/api/obs-state") {
     handleObsStateEndpoint(req, res, url);
+    return;
+  }
+  if (p === "/api/obs-scene-collection.json") {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: "Method not allowed" }));
+      return;
+    }
+    const rawW = Number.parseInt(url.searchParams.get("width") ?? "", 10);
+    const rawH = Number.parseInt(url.searchParams.get("height") ?? "", 10);
+    const sceneDoc = buildObsSceneCollection({
+      origin: reqOrigin,
+      width: Number.isFinite(rawW) ? rawW : 1920,
+      height: Number.isFinite(rawH) ? rawH : 1080,
+      obsTextDir: null,
+    });
+    const body = `${JSON.stringify(sceneDoc, null, 2)}\n`;
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${OBS_SCENE_COLLECTION_FILENAME}"`,
+      "Access-Control-Allow-Origin": "*",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+      "Cache-Control": "no-store",
+      "Content-Length": Buffer.byteLength(body, "utf-8"),
+    });
+    res.end(req.method === "HEAD" ? undefined : body);
     return;
   }
   if (p === "/caster" || p === "/caster/" || p === "/caster.html") {
@@ -321,6 +527,14 @@ const server = http.createServer((req, res) => {
   }
   if (p === "/caster.js") {
     sendFile(req, res, join(trackerDir, "caster.js"), { coopCoep: false });
+    return;
+  }
+  if (p === "/obs-scene.js") {
+    sendFile(req, res, join(trackerDir, "obs-scene.js"), { coopCoep: false });
+    return;
+  }
+  if (p === "/obs-ws.js") {
+    sendFile(req, res, join(trackerDir, "obs-ws.js"), { coopCoep: false });
     return;
   }
   if (p === "/obs" || p === "/obs/" || p === "/obs.html" || p === "/overlay" || p === "/overlay/") {
@@ -442,6 +656,7 @@ const server = http.createServer((req, res) => {
 server.listen(port, "127.0.0.1", () => {
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  boundPort = actualPort;
   const base = `http://127.0.0.1:${actualPort}/`;
   const mediaPath = mediaFile ? `/media/${encodeURIComponent(basename(mediaFile))}` : "";
   const fileSuffix = mediaPath ? `?file=${mediaPath}` : "";
@@ -455,4 +670,8 @@ server.listen(port, "127.0.0.1", () => {
   );
   console.log(`OBS Browser Source:   ${base}obs`);
   console.log(`OBS Caster Deck:      ${base}caster`);
+  console.log(`OBS Custom Dock:      ${base}caster?dock=1`);
+  if (obsTextDir) {
+    console.log(`OBS Text Output:      ${obsTextDir}`);
+  }
 });

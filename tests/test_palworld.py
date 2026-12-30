@@ -2231,6 +2231,290 @@ def test_caster_deck_routes_catalog_sse_and_zero_innerhtml(tmp_path: Path):
             proc.kill()
 
 
+def test_obs_native_dock_scene_collection_ws_and_text_output(tmp_path: Path):
+    import base64
+    import hashlib
+    import re
+    import shutil
+    import subprocess
+    import urllib.parse
+    import urllib.request
+
+    root = Path(__file__).resolve().parents[1]
+    tracker_dir = root / "examples" / "palworld-tracker"
+
+    # Security hygiene: zero `.innerHTML` across all palworld-tracker source files, including new OBS modules.
+    checked_files = [
+        p for p in sorted(tracker_dir.iterdir()) if p.suffix in {".html", ".js", ".ts", ".mjs"}
+    ]
+    checked_names = {p.name for p in checked_files}
+    assert {"obs-scene.js", "obs-ws.js", "caster.html", "caster.js", "serve.mjs"} <= checked_names
+    for path in checked_files:
+        assert ".innerHTML" not in path.read_text(encoding="utf-8"), path.name
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available on PATH")
+
+    # Verify --help documents --obs-text-dir cleanly.
+    help_proc = subprocess.run(
+        [node, str(tracker_dir / "serve.mjs"), "--help"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--obs-text-dir" in help_proc.stdout
+
+    # Verify OBS WebSocket v5 SHA-256 challenge-response matches official spec in Node.
+    pw, salt, challenge = "supersecret", "lM1G234567890==", "challenge-token-xyz"
+    expected_secret = base64.b64encode(hashlib.sha256((pw + salt).encode("utf-8")).digest()).decode("ascii")
+    expected_auth = base64.b64encode(hashlib.sha256((expected_secret + challenge).encode("utf-8")).digest()).decode("ascii")
+    ws_check = subprocess.run(
+        [
+            node,
+            "--input-type=module",
+            "-e",
+            (
+                f"import {{ computeObsAuth }} from {json.dumps(str(tracker_dir / 'obs-ws.js'))};"
+                f"console.log(await computeObsAuth({json.dumps(pw)}, {json.dumps(salt)}, {json.dumps(challenge)}));"
+            ),
+        ],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ws_check.stdout.strip() == expected_auth
+
+    # Prepare --images dir + a secret file outside it to verify path-traversal protection.
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    sample_card_png = b"\x89PNG\r\n\x1a\nCARD-EBP01-025-BYTES"
+    (images_dir / "EBP01-025.png").write_bytes(sample_card_png)
+    outside_secret = tmp_path / "secret.png"
+    outside_secret.write_bytes(b"\x89PNG\r\n\x1a\nTOP-SECRET-OUTSIDE-IMAGES-DIR")
+    obs_text_dir = tmp_path / "obs-text-out" / "nested"
+
+    proc = subprocess.Popen(
+        [
+            node,
+            str(tracker_dir / "serve.mjs"),
+            "--obs-only",
+            "--images",
+            str(images_dir),
+            "--obs-text-dir",
+            str(obs_text_dir),
+            "--port",
+            "0",
+        ],
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        base_url: str | None = None
+        banner_lines: list[str] = []
+        for _ in range(30):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            banner_lines.append(line.strip())
+            m = re.search(r"OBS Custom Dock:\s+(http://127\.0\.0\.1:(\d+))/caster\?dock=1", line)
+            if m:
+                base_url = m.group(1)
+            if "OBS Text Output:" in line:
+                break
+        banner = "\n".join(banner_lines)
+        assert base_url is not None, f"Missing OBS Custom Dock banner (rc={proc.poll()}): {banner}"
+        assert f"OBS Text Output:      {obs_text_dir.resolve()}" in banner
+
+        # Verify /caster?dock=1, /obs-scene.js, and /obs-ws.js serve cleanly.
+        for route, expected_ct, needle in (
+            ("/caster?dock=1", "text/html", "obs-ws-connect-btn"),
+            ("/obs-scene.js", "application/javascript", "buildObsSceneCollection"),
+            ("/obs-ws.js", "application/javascript", "ObsWebSocketClient"),
+        ):
+            with urllib.request.urlopen(f"{base_url}{route}", timeout=5) as resp:
+                assert resp.status == 200
+                assert expected_ct in resp.headers.get("Content-Type", "")
+                assert needle in resp.read().decode("utf-8")
+
+        # Verify GET /api/obs-scene-collection.json for both 1920x1080 and 1280x720.
+        for w, h in ((1920, 1080), (1280, 720)):
+            with urllib.request.urlopen(
+                f"{base_url}/api/obs-scene-collection.json?width={w}&height={h}",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                assert "application/json" in resp.headers.get("Content-Type", "")
+                cd = resp.headers.get("Content-Disposition", "")
+                assert "attachment" in cd and "PalworldTCG-OBS-Scenes.json" in cd
+                scene_doc = json.loads(resp.read().decode("utf-8"))
+
+            assert scene_doc["current_scene"] == "Palworld TCG - Live Tabletop (Corner)"
+            assert scene_doc["current_program_scene"] == "Palworld TCG - Live Tabletop (Corner)"
+            assert scene_doc["name"] == "Palworld TCG Boardcast"
+            assert [s["name"] for s in scene_doc["scene_order"]] == [
+                "Palworld TCG - Live Tabletop (Corner)",
+                "Palworld TCG - Lower Third",
+                "Palworld TCG - Hosted Overlay Relay",
+            ]
+            assert isinstance(scene_doc["modules"], dict)
+            sources = scene_doc["sources"]
+            # Zero em dashes anywhere in scene/source names.
+            for src in sources:
+                assert "\u2014" not in src["name"], src["name"]
+
+            browser_sources = [s for s in sources if s["id"] == "browser_source"]
+            scene_sources = {s["name"]: s for s in sources if s["id"] == "scene"}
+            assert len(scene_sources) == 3
+            assert len(browser_sources) == 4
+            for bs in browser_sources:
+                assert bs["versioned_id"] == "browser_source"
+                assert bs["settings"]["width"] == w
+                assert bs["settings"]["height"] == h
+                assert bs["settings"]["fps"] == 30
+                assert "rgba(0, 0, 0, 0)" in bs["settings"]["css"]
+
+            corner_items = {it["name"]: it for it in scene_sources["Palworld TCG - Live Tabletop (Corner)"]["settings"]["items"]}
+            assert corner_items["Palworld TCG - Overlay (Corner)"]["visible"] is True
+            assert corner_items["Palworld TCG - Live CV Boxes"]["visible"] is False
+
+            by_name = {s["name"]: s for s in browser_sources}
+            assert by_name["Palworld TCG - Overlay (Corner)"]["settings"]["url"] == (
+                f"{base_url}/obs?layout=corner&bg=transparent&showBoard=1&calloutSec=7"
+            )
+            assert by_name["Palworld TCG - Live CV Boxes"]["settings"]["url"] == f"{base_url}/?transparent=1"
+            assert by_name["Palworld TCG - Overlay (Lower Third)"]["settings"]["url"] == (
+                f"{base_url}/obs?layout=lower-third&bg=transparent&showBoard=1&calloutSec=7"
+            )
+            encoded_relay = urllib.parse.quote(f"{base_url}/api/obs-state", safe="")
+            assert by_name["Palworld TCG - Hosted Relay Overlay"]["settings"]["url"] == (
+                f"https://palworldcenter.com/play/boardcast/overlay?relay={encoded_relay}"
+                "&layout=corner&bg=transparent&callout=1&board=1"
+            )
+
+        # Verify GET /api/obs-state reports obsTextDirEnabled=True without exposing host path.
+        with urllib.request.urlopen(f"{base_url}/api/obs-state", timeout=5) as resp:
+            raw_state = resp.read().decode("utf-8")
+            assert str(obs_text_dir) not in raw_state
+            state_doc = json.loads(raw_state)
+            assert state_doc["obsTextDirEnabled"] is True
+
+        # Initial --obs-text-dir files exist immediately on startup.
+        assert (obs_text_dir / "p1_life.txt").read_text(encoding="utf-8") == "10"
+        assert (obs_text_dir / "spotlight_card.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+        # POST /api/obs-state updates all text files + copies matching spotlight card PNG.
+        payload = {
+            "source": "caster",
+            "turnNumber": 5,
+            "activePlayer": "p2",
+            "timeOfDay": "night",
+            "headline": "Turn 5 Lethal Swing",
+            "clearSpotlight": False,
+            "spotlight": {
+                "id": "EBP01-025",
+                "name": "Jormuntide Ignis",
+                "kind": "pal",
+                "color": "Red",
+                "cost": 7,
+                "power": 1500,
+                "strike": 3,
+                "rulesText": "[On Deploy] Deal 600 damage.",
+            },
+            "board": {
+                "p1": {"label": "Alice", "life": 7, "soulsStanding": 3, "soulsTotal": 5, "pals": 2, "grave": 4},
+                "p2": {"label": "Bob", "life": 4, "soulsStanding": 2, "soulsTotal": 4, "pals": 3, "grave": 6},
+            },
+        }
+        req = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+
+        assert (obs_text_dir / "p1_name.txt").read_text(encoding="utf-8") == "Alice"
+        assert (obs_text_dir / "p1_life.txt").read_text(encoding="utf-8") == "7"
+        assert (obs_text_dir / "p1_souls.txt").read_text(encoding="utf-8") == "3/5"
+        assert (obs_text_dir / "p1_pals.txt").read_text(encoding="utf-8") == "2"
+        assert (obs_text_dir / "p1_grave.txt").read_text(encoding="utf-8") == "4"
+        assert (obs_text_dir / "p2_name.txt").read_text(encoding="utf-8") == "Bob"
+        assert (obs_text_dir / "p2_life.txt").read_text(encoding="utf-8") == "4"
+        assert (obs_text_dir / "p2_souls.txt").read_text(encoding="utf-8") == "2/4"
+        assert (obs_text_dir / "p2_pals.txt").read_text(encoding="utf-8") == "3"
+        assert (obs_text_dir / "p2_grave.txt").read_text(encoding="utf-8") == "6"
+        assert (obs_text_dir / "turn.txt").read_text(encoding="utf-8") == "Turn 5"
+        assert (obs_text_dir / "time_of_day.txt").read_text(encoding="utf-8") == "Night"
+        assert (obs_text_dir / "active_player.txt").read_text(encoding="utf-8") == "Bob"
+        assert (obs_text_dir / "headline.txt").read_text(encoding="utf-8") == "Turn 5 Lethal Swing"
+        assert (obs_text_dir / "spotlight_card_id.txt").read_text(encoding="utf-8") == "EBP01-025"
+        assert (obs_text_dir / "spotlight_card_name.txt").read_text(encoding="utf-8") == "Jormuntide Ignis"
+        stats_txt = (obs_text_dir / "spotlight_card_stats.txt").read_text(encoding="utf-8")
+        assert "Pal" in stats_txt and "Power 1500" in stats_txt and "Strike 3" in stats_txt
+        assert (obs_text_dir / "spotlight_card_rules.txt").read_text(encoding="utf-8") == "[On Deploy] Deal 600 damage."
+        assert (obs_text_dir / "spotlight_card.png").read_bytes() == sample_card_png
+        assert not list(obs_text_dir.glob("*.tmp"))
+
+        # Path-traversal protection: ../secret.png must never be copied.
+        traversal_payload = {
+            **payload,
+            "spotlight": {"id": "UNKNOWN-001", "name": "Traversal Test", "art": "../secret.png"},
+        }
+        req_trav = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=json.dumps(traversal_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_trav, timeout=5) as resp:
+            assert resp.status == 200
+        trav_png = (obs_text_dir / "spotlight_card.png").read_bytes()
+        assert trav_png.startswith(b"\x89PNG\r\n\x1a\n")
+        assert b"TOP-SECRET" not in trav_png
+
+        # clearSpotlight: True empties spotlight text files and writes valid 1x1 transparent PNG.
+        clear_payload = {**payload, "clearSpotlight": True, "spotlight": None}
+        req_clear = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=json.dumps(clear_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_clear, timeout=5) as resp:
+            assert resp.status == 200
+
+        for fname in (
+            "spotlight_card_id.txt",
+            "spotlight_card_name.txt",
+            "spotlight_card_stats.txt",
+            "spotlight_card_rules.txt",
+        ):
+            assert (obs_text_dir / fname).read_text(encoding="utf-8") == "", fname
+        cleared_png = (obs_text_dir / "spotlight_card.png").read_bytes()
+        assert cleared_png.startswith(b"\x89PNG\r\n\x1a\n")
+        assert len(cleared_png) == 68
+        from io import BytesIO
+        from PIL import Image
+
+        with Image.open(BytesIO(cleared_png)) as im:
+            assert im.size == (1, 1)
+            assert im.convert("RGBA").getpixel((0, 0)) == (0, 0, 0, 0)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+
 
 
 

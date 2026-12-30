@@ -8,8 +8,12 @@
 // `PalworldBoardcastV1` JSON export.
 // Uses pure `document.createElement` + `textContent` (zero `innerHTML`).
 
+import { buildObsSceneCollection, OBS_SCENE_COLLECTION_FILENAME } from "./obs-scene.js";
+import { ObsWebSocketClient } from "./obs-ws.js";
+
 const OBS_CHANNEL_NAME = "tabletopcv-obs-overlay";
 const CALIBRATION_STORAGE_KEY = "tabletopcv:playmat-calibration";
+const OBS_WS_PREFS_STORAGE_KEY = "tabletopcv:obs-ws-prefs";
 const HOSTED_OVERLAY_BASE = "https://palworldcenter.com/play/boardcast/overlay";
 const PALWORLD_CENTER_BASE = "https://palworldcenter.com";
 const FORK_CODE_PREFIX = "PWCF.";
@@ -133,17 +137,41 @@ const p2CardEl = byId("p2-card");
 const p1NameInput = byId("p1-name-input");
 const p2NameInput = byId("p2-name-input");
 
+const obsBuilderDetails = byId("obs-builder-details");
+const calibrationDetails = byId("calibration-details");
 const obsLayoutSelect = byId("obs-layout-select");
 const obsPositionSelect = byId("obs-position-select");
 const obsBgSelect = byId("obs-bg-select");
 const obsCalloutSelect = byId("obs-callout-select");
 const obsShowBoardCheck = byId("obs-show-board-check");
 const obsLocalUrlInput = byId("obs-local-url");
+const obsDockUrlInput = byId("obs-dock-url");
 const obsHostedUrlInput = byId("obs-hosted-url");
 const copyLocalObsBtn = byId("copy-local-obs-btn");
 const openLocalObsLink = byId("open-local-obs-link");
+const copyDockObsBtn = byId("copy-dock-obs-btn");
+const openDockObsLink = byId("open-dock-obs-link");
 const copyHostedObsBtn = byId("copy-hosted-obs-btn");
 const openHostedObsLink = byId("open-hosted-obs-link");
+
+const obsWsStatusEl = byId("obs-ws-status");
+const obsWsBadgesEl = byId("obs-ws-badges");
+const obsBadgeRecEl = byId("obs-badge-rec");
+const obsBadgeLiveEl = byId("obs-badge-live");
+const obsBadgeReplayEl = byId("obs-badge-replay");
+const obsWsUrlInput = byId("obs-ws-url-input");
+const obsWsPasswordInput = byId("obs-ws-password-input");
+const obsWsConnectBtn = byId("obs-ws-connect-btn");
+const obsAutoRecordCheck = byId("obs-auto-record-check");
+const obsWsRecordBtn = byId("obs-ws-record-btn");
+const obsWsRecordLabel = byId("obs-ws-record-label");
+const obsClipHighlightBtn = byId("obs-clip-highlight-btn");
+const obsScenesWrapEl = byId("obs-scenes-wrap");
+const obsActiveSceneTagEl = byId("obs-active-scene-tag");
+const obsScenePillsEl = byId("obs-scene-pills");
+const obsSceneResSelect = byId("obs-scene-res-select");
+const downloadObsSceneBtn = byId("download-obs-scene-btn");
+const obsWsFeedbackEl = byId("obs-ws-feedback");
 
 const calSourceTagEl = byId("cal-source-tag");
 const calCameraBtn = byId("cal-camera-btn");
@@ -177,6 +205,16 @@ const srAnnouncer = byId("sr-announcer");
 // --- Application State ---
 const params = new URLSearchParams(window.location.search);
 const imagesBase = (params.get("images") || "/images/").replace(/\/?$/, "/");
+const isDockMode = params.get("dock") === "1" || params.get("dock") === "true";
+
+if (isDockMode) {
+  document.body.classList.add("is-dock");
+  obsBuilderDetails.open = false;
+  calibrationDetails.open = false;
+}
+
+const obsWs = new ObsWebSocketClient();
+let obsFeedbackTimer = null;
 
 const obsChannel = typeof window.BroadcastChannel === "function"
   ? new window.BroadcastChannel(OBS_CHANNEL_NAME)
@@ -1004,8 +1042,181 @@ function syncObsBuilderUrls() {
 
   obsLocalUrlInput.value = localUrl.toString();
   openLocalObsLink.href = localPreviewUrl.toString();
+  const dockUrl = new URL("/caster", origin);
+  dockUrl.searchParams.set("dock", "1");
+  obsDockUrlInput.value = dockUrl.toString();
+  openDockObsLink.href = dockUrl.toString();
   obsHostedUrlInput.value = hostedUrl.toString();
   openHostedObsLink.href = hostedPreviewUrl.toString();
+}
+
+// --- OBS Studio WebSocket v5 & Scene Collection Export ---
+
+function showObsFeedback(text) {
+  obsWsFeedbackEl.textContent = text;
+  obsWsFeedbackEl.hidden = !text;
+  if (obsFeedbackTimer !== null) {
+    window.clearTimeout(obsFeedbackTimer);
+    obsFeedbackTimer = null;
+  }
+  if (text) {
+    obsFeedbackTimer = window.setTimeout(() => {
+      obsWsFeedbackEl.hidden = true;
+      obsFeedbackTimer = null;
+    }, 4500);
+  }
+}
+
+function loadObsWsPrefs() {
+  try {
+    const raw = window.localStorage.getItem(OBS_WS_PREFS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return;
+    if (typeof parsed.url === "string" && parsed.url.trim()) {
+      obsWsUrlInput.value = parsed.url.trim();
+    }
+    if (typeof parsed.autoRecordWithObs === "boolean") {
+      obsAutoRecordCheck.checked = parsed.autoRecordWithObs;
+    }
+  } catch {
+    // Ignore malformed prefs.
+  }
+}
+
+function saveObsWsPrefs() {
+  // Never store the OBS WebSocket password in localStorage (in-memory only).
+  try {
+    window.localStorage.setItem(
+      OBS_WS_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        url: obsWsUrlInput.value.trim() || "ws://127.0.0.1:4455",
+        autoRecordWithObs: Boolean(obsAutoRecordCheck.checked),
+      }),
+    );
+  } catch {
+    // Ignore restricted localStorage.
+  }
+}
+
+function renderObsScenePills(scenes, activeScene) {
+  clearEl(obsScenePillsEl);
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    obsScenesWrapEl.hidden = true;
+    return;
+  }
+  obsScenesWrapEl.hidden = false;
+  obsActiveSceneTagEl.textContent = activeScene || "";
+
+  for (const name of scenes) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isAct = name === activeScene;
+    btn.className = isAct ? "obs-scene-pill is-active" : "obs-scene-pill";
+    btn.setAttribute("aria-pressed", String(isAct));
+    btn.textContent = name;
+    btn.title = `Switch OBS program scene to ${name}`;
+    btn.addEventListener("click", () => {
+      void obsWs.setCurrentProgramScene(name).catch((err) => {
+        showObsFeedback(err instanceof Error ? err.message : "Failed to switch OBS scene");
+      });
+    });
+    obsScenePillsEl.appendChild(btn);
+  }
+}
+
+function renderObsWsState(st) {
+  const isConn = st.status === "connected";
+  const isBusy = st.status === "connecting" || st.status === "authenticating";
+
+  if (isConn) {
+    obsWsStatusEl.className = st.recordActive ? "status-text status-recording" : "status-text status-ready";
+    obsWsStatusEl.textContent = st.obsWebSocketVersion ? `Connected · v${st.obsWebSocketVersion}` : "Connected";
+  } else if (isBusy) {
+    obsWsStatusEl.className = "status-text status-idle";
+    obsWsStatusEl.textContent = st.status === "authenticating" ? "Authenticating…" : "Connecting…";
+  } else if (st.status === "error") {
+    obsWsStatusEl.className = "status-text status-error";
+    obsWsStatusEl.textContent = "Error";
+    if (st.message) showObsFeedback(st.message);
+  } else {
+    obsWsStatusEl.className = "status-text status-idle";
+    obsWsStatusEl.textContent = "Disconnected";
+  }
+
+  obsWsConnectBtn.textContent = isConn || isBusy ? "Disconnect" : "Connect";
+  obsWsRecordBtn.disabled = !isConn;
+  obsWsRecordBtn.classList.toggle("is-recording", Boolean(isConn && st.recordActive));
+  obsWsRecordBtn.setAttribute("aria-pressed", String(Boolean(isConn && st.recordActive)));
+  obsWsRecordLabel.textContent = isConn && st.recordActive ? "Stop OBS Rec" : "OBS Record";
+
+  const showBadges = isConn && (st.recordActive || st.streamActive || st.replayBufferActive);
+  obsWsBadgesEl.hidden = !showBadges;
+  obsBadgeRecEl.hidden = !(isConn && st.recordActive);
+  obsBadgeLiveEl.hidden = !(isConn && st.streamActive);
+  obsBadgeReplayEl.hidden = !(isConn && st.replayBufferActive);
+
+  renderObsScenePills(isConn ? st.scenes : [], st.currentProgramScene);
+}
+
+function downloadObsSceneCollection() {
+  const origin = window.location.origin && window.location.origin !== "null"
+    ? window.location.origin
+    : "http://127.0.0.1:8766";
+  const [rawW, rawH] = (obsSceneResSelect.value || "1920x1080").split("x");
+  const width = Number.parseInt(rawW, 10) || 1920;
+  const height = Number.parseInt(rawH, 10) || 1080;
+  const doc = buildObsSceneCollection({ origin, width, height });
+  const blob = new Blob([`${JSON.stringify(doc, null, 2)}\n`], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = OBS_SCENE_COLLECTION_FILENAME;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showObsFeedback(`Downloaded ${OBS_SCENE_COLLECTION_FILENAME} (${width} × ${height}) — import via OBS Scene Collection > Import.`);
+  announce("OBS scene collection downloaded");
+}
+
+async function triggerClipHighlight() {
+  const activeLabel = matchState[matchState.activePlayer].label;
+  const spot = matchState.spotlight;
+  const customHeadline = calloutHeadlineInput.value.trim();
+  const headline = customHeadline
+    ? `Highlight: ${customHeadline}`
+    : spot
+      ? `Highlight / KO: ${spot.name} (${activeLabel})`
+      : `Highlight / KO (${activeLabel} · Turn ${matchState.turnNumber})`;
+
+  recordMatchEntry({
+    kind: "highlight",
+    side: matchState.activePlayer,
+    headline,
+    actingCardId: spot ? spot.id : null,
+    card: spot,
+    forceRecord: true,
+  });
+
+  if (obsWs.connected && obsWs.state.replayBufferActive) {
+    try {
+      await obsWs.saveReplayBuffer();
+      showObsFeedback("OBS Replay Buffer saved and highlight logged.");
+      announce("OBS replay saved and highlight logged");
+      return;
+    } catch (err) {
+      showObsFeedback(
+        `Highlight logged; OBS replay failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+  }
+
+  if (obsWs.connected) {
+    showObsFeedback("Highlight logged (enable OBS Replay Buffer to also save video clips).");
+  } else {
+    showObsFeedback("Highlight logged to match timeline.");
+  }
+  announce("Highlight logged");
 }
 
 // --- 2D Projective Homography & 4-Corner Calibration ---
@@ -1665,9 +1876,12 @@ function recordMatchEntry({
   overrideBoard = null,
   overrideTurn = null,
   overrideTime = null,
+  forceRecord = false,
 }) {
-  if (!recState.recording) return;
-  const tSec = Math.round(((Date.now() - recState.startedAtMs) / 1000) * 100) / 100;
+  if (!recState.recording && !forceRecord) return;
+  const tSec = recState.recording
+    ? Math.round(((Date.now() - recState.startedAtMs) / 1000) * 100) / 100
+    : (recState.entries.length > 0 ? recState.entries[recState.entries.length - 1].tSec : 0);
   const entry = {
     tSec,
     turnNumber: overrideTurn ?? matchState.turnNumber,
@@ -1752,19 +1966,8 @@ function updateRecordingUi() {
   }
 }
 
-function toggleRecording() {
-  if (recState.recording) {
-    recState.recording = false;
-    if (recState.clockTimer !== null) {
-      window.clearInterval(recState.clockTimer);
-      recState.clockTimer = null;
-    }
-    updateRecordingUi();
-    renderSessionLog();
-    announce("Recording stopped");
-    return;
-  }
-
+function startRecording({ reason = null } = {}) {
+  if (recState.recording) return;
   recState.recording = true;
   recState.startedAtMs = Date.now();
   recClockEl.textContent = "00:00";
@@ -1777,11 +1980,33 @@ function toggleRecording() {
   recordMatchEntry({
     kind: "turn",
     side: matchState.activePlayer,
-    headline: `Match started · Turn ${matchState.turnNumber} (${matchState[matchState.activePlayer].label})`,
+    headline: reason
+      ? `${reason} · Turn ${matchState.turnNumber} (${matchState[matchState.activePlayer].label})`
+      : `Match started · Turn ${matchState.turnNumber} (${matchState[matchState.activePlayer].label})`,
     actingCardId: matchState.spotlight ? matchState.spotlight.id : null,
     card: matchState.spotlight,
   });
   announce("Recording started");
+}
+
+function stopRecording() {
+  if (!recState.recording) return;
+  recState.recording = false;
+  if (recState.clockTimer !== null) {
+    window.clearInterval(recState.clockTimer);
+    recState.clockTimer = null;
+  }
+  updateRecordingUi();
+  renderSessionLog();
+  announce("Recording stopped");
+}
+
+function toggleRecording() {
+  if (recState.recording) {
+    stopRecording();
+    return;
+  }
+  startRecording();
 }
 
 function encodeForkCode(payload) {
@@ -1921,15 +2146,17 @@ function buildBoardcastJsonExport() {
 
     for (let idx = 0; idx < group.length; idx += 1) {
       const e = group[idx];
-      const evKind = e.actingCardId
-        ? (e.card && e.card.kind === "structure"
-            ? "structure_built"
-            : e.card && e.card.kind === "event"
-              ? "event_cast"
-              : e.card && e.card.kind === "gear"
-                ? "gear_played"
-                : "pal_deployed")
-        : "soul_economy_changed";
+      const evKind = e.kind === "highlight"
+        ? "card_left_board"
+        : e.actingCardId
+          ? (e.card && e.card.kind === "structure"
+              ? "structure_built"
+              : e.card && e.card.kind === "event"
+                ? "event_cast"
+                : e.card && e.card.kind === "gear"
+                  ? "gear_played"
+                  : "pal_deployed")
+          : "soul_economy_changed";
       const ev = {
         tSec: e.tSec,
         side: e.side,
@@ -1938,6 +2165,7 @@ function buildBoardcastJsonExport() {
         cardName: e.card ? e.card.name : null,
         summary: e.headline,
         turnNumber: tNum,
+        ...(e.kind === "highlight" ? { note: "ko_or_left" } : {}),
       };
       turnEvents.push(ev);
       allEvents.push(ev);
@@ -2187,8 +2415,68 @@ for (const ctrl of [obsLayoutSelect, obsPositionSelect, obsBgSelect, obsCalloutS
 copyLocalObsBtn.addEventListener("click", () => {
   void copyWithFeedback(copyLocalObsBtn, obsLocalUrlInput.value, "Copy");
 });
+copyDockObsBtn.addEventListener("click", () => {
+  void copyWithFeedback(copyDockObsBtn, obsDockUrlInput.value, "Copy");
+});
 copyHostedObsBtn.addEventListener("click", () => {
   void copyWithFeedback(copyHostedObsBtn, obsHostedUrlInput.value, "Copy");
+});
+
+// OBS WebSocket v5 & Scene Collection Export listeners
+obsWs.addEventListener("state", (ev) => {
+  renderObsWsState(ev.detail);
+});
+obsWs.addEventListener("record", (ev) => {
+  if (!obsAutoRecordCheck.checked) return;
+  const detail = ev.detail || {};
+  if (detail.outputState === "OBS_WEBSOCKET_OUTPUT_STARTED" || (detail.outputActive && !recState.recording && !detail.outputState)) {
+    startRecording({ reason: "OBS recording started" });
+    showObsFeedback("OBS recording started — Boardcast match recorder synced to 00:00.");
+  } else if (detail.outputState === "OBS_WEBSOCKET_OUTPUT_STOPPED" || (!detail.outputActive && recState.recording && !detail.outputState)) {
+    stopRecording();
+    showObsFeedback("OBS recording stopped — Boardcast match recorder stopped.");
+  }
+});
+
+obsWsUrlInput.addEventListener("change", saveObsWsPrefs);
+obsAutoRecordCheck.addEventListener("change", saveObsWsPrefs);
+
+obsWsConnectBtn.addEventListener("click", () => {
+  const st = obsWs.state.status;
+  if (st === "connected" || st === "connecting" || st === "authenticating") {
+    obsWs.disconnect();
+    return;
+  }
+  saveObsWsPrefs();
+  obsWs.connect(obsWsUrlInput.value.trim(), obsWsPasswordInput.value);
+});
+
+obsWsPasswordInput.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    saveObsWsPrefs();
+    obsWs.connect(obsWsUrlInput.value.trim(), obsWsPasswordInput.value);
+  }
+});
+
+obsWsRecordBtn.addEventListener("click", () => {
+  if (!obsWs.connected) return;
+  const action = obsWs.state.recordActive ? obsWs.stopRecord() : obsWs.startRecord();
+  void action.catch((err) => {
+    showObsFeedback(err instanceof Error ? err.message : "OBS record command failed");
+  });
+});
+
+obsClipHighlightBtn.addEventListener("click", () => {
+  void triggerClipHighlight();
+});
+
+downloadObsSceneBtn.addEventListener("click", downloadObsSceneCollection);
+
+calibrationDetails.addEventListener("toggle", () => {
+  if (calibrationDetails.open) {
+    renderCalibrationFrame(true);
+  }
 });
 
 // Calibration listeners
@@ -2283,13 +2571,17 @@ window.addEventListener("keydown", (ev) => {
 });
 
 window.addEventListener("beforeunload", () => {
+  obsWs.disconnect();
   stopCalibrationCamera();
   if (calState.objectUrl) URL.revokeObjectURL(calState.objectUrl);
   if (recState.clockTimer !== null) window.clearInterval(recState.clockTimer);
   if (calState.rafId !== null) window.cancelAnimationFrame(calState.rafId);
+  if (obsFeedbackTimer !== null) window.clearTimeout(obsFeedbackTimer);
 });
 
 // --- Initialization ---
+loadObsWsPrefs();
+renderObsWsState(obsWs.state);
 loadCalibrationFromStorage();
 syncCalibrationMeta();
 renderCalibrationFrame(true);
