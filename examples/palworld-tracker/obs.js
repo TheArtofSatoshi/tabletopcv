@@ -58,6 +58,18 @@ function colorBadgeClass(color) {
   return "obs-color-neutral";
 }
 
+function hideSpotlight() {
+  if (hideTimer !== null) {
+    window.clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+  lastSpotlightKey = "";
+  if (spotlightEl) {
+    spotlightEl.classList.add("is-hidden");
+    clearEl(spotlightEl);
+  }
+}
+
 function scheduleSpotlightAutoHide() {
   if (hideTimer !== null) {
     window.clearTimeout(hideTimer);
@@ -315,7 +327,9 @@ function applyObsState(payload, meta = {}) {
   }
 
   renderBoardStrip(payload);
-  if (payload.spotlight) {
+  if (payload.clearSpotlight) {
+    hideSpotlight();
+  } else if (payload.spotlight) {
     renderSpotlight(payload.spotlight, payload.headline);
   }
 }

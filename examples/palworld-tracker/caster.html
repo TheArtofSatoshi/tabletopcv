@@ -1,0 +1,501 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Palworld TCG Caster Control Deck · TabletopCV</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap"
+    crossorigin="anonymous"
+  />
+  <link rel="stylesheet" href="/caster.css" />
+  <script type="module" src="/caster.js"></script>
+</head>
+<body>
+  <a href="#caster-main" class="skip-link visually-hidden">Skip to caster controls</a>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark">
+          <svg class="ui-icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="12" height="16" rx="2"></rect>
+            <path d="M9 4h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-2"></path>
+          </svg>
+          <span>Palworld TCG</span>
+        </span>
+        <span class="topbar-sep" aria-hidden="true">/</span>
+        <h1 class="brand-sub">Caster control deck</h1>
+        <span id="relay-status" class="status-text status-idle">Loading catalog…</span>
+      </div>
+
+      <div class="toolbar">
+        <div class="file-btn-wrap">
+          <input id="catalog-file-input" type="file" accept="application/json,.json" class="visually-hidden" />
+          <label for="catalog-file-input" class="btn btn-ghost btn-file" id="catalog-file-label" hidden>Load catalog</label>
+        </div>
+        <button id="header-record-btn" type="button" class="btn" aria-pressed="false">
+          <span class="rec-dot" aria-hidden="true"></span>
+          <span id="header-record-label">Record match</span>
+        </button>
+        <button id="header-export-btn" type="button" class="btn btn-primary">Export Boardcast JSON</button>
+        <a href="/" class="btn btn-ghost">Live tracker</a>
+        <a href="/boardcast" class="btn btn-ghost">Boardcast</a>
+      </div>
+    </header>
+
+    <main id="caster-main" class="deck-grid">
+      <!-- Left Column: Spotlight Search, Live Scoreboard, OBS URL Builder -->
+      <div class="deck-column">
+        <!-- 1. Instant Card Spotlight Search & Callout Push -->
+        <section class="panel spotlight-search-panel" aria-labelledby="spotlight-heading">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h2 id="spotlight-heading">Card spotlight search</h2>
+              <span id="catalog-count" class="mono-tag">0 cards</span>
+            </div>
+            <div class="panel-head-actions">
+              <button id="clear-spotlight-btn" type="button" class="mini-btn" title="Clear active OBS spotlight (C)">
+                <span>Clear spotlight</span>
+                <kbd class="kbd">C</kbd>
+              </button>
+            </div>
+          </div>
+
+          <div class="search-controls">
+            <div class="search-field-wrap">
+              <label for="card-search-input" class="visually-hidden">Search cards by name, number, color, or kind</label>
+              <svg class="ui-icon search-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="11" cy="11" r="7"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input
+                id="card-search-input"
+                type="search"
+                class="text-input search-input"
+                placeholder="Search name, ID (EBP01-025), color, or kind"
+                autocomplete="off"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded="true"
+                aria-controls="card-results-list"
+              />
+              <kbd class="kbd search-kbd" aria-hidden="true">/</kbd>
+            </div>
+
+            <div class="filter-row" role="group" aria-label="Filter cards by color or kind">
+              <button type="button" class="filter-chip is-active" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="filter-chip" data-filter="color:red" aria-pressed="false">
+                <span class="color-dot dot-red" aria-hidden="true"></span>Red
+              </button>
+              <button type="button" class="filter-chip" data-filter="color:blue" aria-pressed="false">
+                <span class="color-dot dot-blue" aria-hidden="true"></span>Blue
+              </button>
+              <button type="button" class="filter-chip" data-filter="color:green" aria-pressed="false">
+                <span class="color-dot dot-green" aria-hidden="true"></span>Green
+              </button>
+              <button type="button" class="filter-chip" data-filter="color:purple" aria-pressed="false">
+                <span class="color-dot dot-purple" aria-hidden="true"></span>Purple
+              </button>
+              <button type="button" class="filter-chip" data-filter="kind:pal" aria-pressed="false">Pal</button>
+              <button type="button" class="filter-chip" data-filter="kind:structure" aria-pressed="false">Structure</button>
+              <button type="button" class="filter-chip" data-filter="kind:gear" aria-pressed="false">Gear</button>
+              <button type="button" class="filter-chip" data-filter="kind:event" aria-pressed="false">Event</button>
+              <button type="button" class="filter-chip" data-filter="kind:soul" aria-pressed="false">Soul</button>
+            </div>
+
+            <div class="callout-row">
+              <label for="callout-headline-input" class="visually-hidden">Optional callout banner headline</label>
+              <input
+                id="callout-headline-input"
+                type="text"
+                class="text-input callout-input"
+                maxlength="80"
+                placeholder="Optional callout banner (e.g. Turn 4 lethal push)"
+                autocomplete="off"
+              />
+              <button id="push-spotlight-btn" type="button" class="btn btn-sm">Push live</button>
+            </div>
+          </div>
+
+          <div class="spotlight-split">
+            <ul
+              id="card-results-list"
+              class="card-results-list"
+              role="listbox"
+              aria-label="Matching cards"
+            ></ul>
+
+            <div class="on-air-preview" aria-live="polite">
+              <div class="on-air-head">
+                <span id="on-air-badge" class="mono-tag">Spotlight off air</span>
+                <span id="on-air-id" class="mono-tag">—</span>
+              </div>
+              <div id="on-air-body" class="on-air-body">
+                <p class="empty-note">Select a card or press Enter to push to the OBS spotlight.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Live Broadcast Scoreboard & Keyboard Hotkeys -->
+        <section class="panel scoreboard-panel" aria-labelledby="scoreboard-heading">
+          <div class="panel-head">
+            <h2 id="scoreboard-heading">Live broadcast scoreboard</h2>
+            <div class="match-clock-controls">
+              <div class="stepper-inline" role="group" aria-label="Turn number">
+                <button id="turn-dec-btn" type="button" class="step-btn" aria-label="Previous turn">−</button>
+                <span id="turn-value" class="turn-readout">Turn 1</span>
+                <button id="turn-inc-btn" type="button" class="step-btn" aria-label="Next turn number">+</button>
+              </div>
+
+              <button id="next-turn-btn" type="button" class="mini-btn" title="Advance turn and switch active player (T)">
+                <span>Next turn</span>
+                <kbd class="kbd">T</kbd>
+              </button>
+
+              <div class="seg-group" role="group" aria-label="Active player">
+                <button id="active-p1-btn" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">P1</button>
+                <button id="active-p2-btn" type="button" class="mini-btn tab-btn" aria-pressed="false">P2</button>
+              </div>
+
+              <button id="time-toggle-btn" type="button" class="mini-btn" aria-pressed="false" title="Toggle Day and Night (D)">
+                <span id="time-toggle-label">Day</span>
+                <kbd class="kbd">D</kbd>
+              </button>
+            </div>
+          </div>
+
+          <div class="players-grid">
+            <!-- Player 1 Card -->
+            <div class="player-card is-p1 is-active" id="p1-card">
+              <div class="player-card-head">
+                <span class="side-dot dot-p1" aria-hidden="true"></span>
+                <span class="side-code">P1</span>
+                <label for="p1-name-input" class="visually-hidden">Player 1 name or deck</label>
+                <input
+                  id="p1-name-input"
+                  type="text"
+                  class="player-name-input"
+                  value="Player 1"
+                  maxlength="36"
+                  autocomplete="off"
+                />
+              </div>
+
+              <div class="deck-color-picker" role="group" aria-label="Player 1 deck colors" data-side="p1">
+                <button type="button" class="color-tag-btn" data-color="Red" aria-pressed="false"><span class="color-dot dot-red" aria-hidden="true"></span>Red</button>
+                <button type="button" class="color-tag-btn" data-color="Blue" aria-pressed="false"><span class="color-dot dot-blue" aria-hidden="true"></span>Blue</button>
+                <button type="button" class="color-tag-btn" data-color="Green" aria-pressed="false"><span class="color-dot dot-green" aria-hidden="true"></span>Green</button>
+                <button type="button" class="color-tag-btn" data-color="Purple" aria-pressed="false"><span class="color-dot dot-purple" aria-hidden="true"></span>Purple</button>
+              </div>
+
+              <div class="life-block">
+                <div class="life-block-top">
+                  <span class="metric-label">Life</span>
+                  <div class="life-controls">
+                    <button id="p1-life-dec" type="button" class="step-btn step-btn-lg" aria-label="Decrease Player 1 Life">−</button>
+                    <strong id="p1-life-val" class="life-figure">10</strong>
+                    <button id="p1-life-inc" type="button" class="step-btn step-btn-lg" aria-label="Increase Player 1 Life">+</button>
+                  </div>
+                </div>
+                <div id="p1-life-pips" class="life-pips" aria-hidden="true"></div>
+              </div>
+
+              <div class="counter-rows">
+                <div class="counter-row">
+                  <span class="counter-label">Souls ready / total</span>
+                  <div class="counter-controls">
+                    <button id="p1-souls-stand-dec" type="button" class="step-btn" aria-label="Decrease P1 standing souls">−</button>
+                    <span id="p1-souls-stand-val" class="counter-val">0</span>
+                    <button id="p1-souls-stand-inc" type="button" class="step-btn" aria-label="Increase P1 standing souls">+</button>
+                    <span class="counter-slash" aria-hidden="true">/</span>
+                    <button id="p1-souls-total-dec" type="button" class="step-btn" aria-label="Decrease P1 total souls">−</button>
+                    <span id="p1-souls-total-val" class="counter-val">0</span>
+                    <button id="p1-souls-total-inc" type="button" class="step-btn" aria-label="Increase P1 total souls">+</button>
+                  </div>
+                </div>
+                <div class="counter-row">
+                  <span class="counter-label">Base Pals (0–5)</span>
+                  <div class="counter-controls">
+                    <button id="p1-pals-dec" type="button" class="step-btn" aria-label="Decrease P1 Base Pals">−</button>
+                    <span id="p1-pals-val" class="counter-val">0</span>
+                    <button id="p1-pals-inc" type="button" class="step-btn" aria-label="Increase P1 Base Pals">+</button>
+                  </div>
+                </div>
+                <div class="counter-row">
+                  <span class="counter-label">Graveyard (0–60)</span>
+                  <div class="counter-controls">
+                    <button id="p1-grave-dec" type="button" class="step-btn" aria-label="Decrease P1 Graveyard">−</button>
+                    <span id="p1-grave-val" class="counter-val">0</span>
+                    <button id="p1-grave-inc" type="button" class="step-btn" aria-label="Increase P1 Graveyard">+</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Player 2 Card -->
+            <div class="player-card is-p2" id="p2-card">
+              <div class="player-card-head">
+                <span class="side-dot dot-p2" aria-hidden="true"></span>
+                <span class="side-code">P2</span>
+                <label for="p2-name-input" class="visually-hidden">Player 2 name or deck</label>
+                <input
+                  id="p2-name-input"
+                  type="text"
+                  class="player-name-input"
+                  value="Player 2"
+                  maxlength="36"
+                  autocomplete="off"
+                />
+              </div>
+
+              <div class="deck-color-picker" role="group" aria-label="Player 2 deck colors" data-side="p2">
+                <button type="button" class="color-tag-btn" data-color="Red" aria-pressed="false"><span class="color-dot dot-red" aria-hidden="true"></span>Red</button>
+                <button type="button" class="color-tag-btn" data-color="Blue" aria-pressed="false"><span class="color-dot dot-blue" aria-hidden="true"></span>Blue</button>
+                <button type="button" class="color-tag-btn" data-color="Green" aria-pressed="false"><span class="color-dot dot-green" aria-hidden="true"></span>Green</button>
+                <button type="button" class="color-tag-btn" data-color="Purple" aria-pressed="false"><span class="color-dot dot-purple" aria-hidden="true"></span>Purple</button>
+              </div>
+
+              <div class="life-block">
+                <div class="life-block-top">
+                  <span class="metric-label">Life</span>
+                  <div class="life-controls">
+                    <button id="p2-life-dec" type="button" class="step-btn step-btn-lg" aria-label="Decrease Player 2 Life">−</button>
+                    <strong id="p2-life-val" class="life-figure">10</strong>
+                    <button id="p2-life-inc" type="button" class="step-btn step-btn-lg" aria-label="Increase Player 2 Life">+</button>
+                  </div>
+                </div>
+                <div id="p2-life-pips" class="life-pips" aria-hidden="true"></div>
+              </div>
+
+              <div class="counter-rows">
+                <div class="counter-row">
+                  <span class="counter-label">Souls ready / total</span>
+                  <div class="counter-controls">
+                    <button id="p2-souls-stand-dec" type="button" class="step-btn" aria-label="Decrease P2 standing souls">−</button>
+                    <span id="p2-souls-stand-val" class="counter-val">0</span>
+                    <button id="p2-souls-stand-inc" type="button" class="step-btn" aria-label="Increase P2 standing souls">+</button>
+                    <span class="counter-slash" aria-hidden="true">/</span>
+                    <button id="p2-souls-total-dec" type="button" class="step-btn" aria-label="Decrease P2 total souls">−</button>
+                    <span id="p2-souls-total-val" class="counter-val">0</span>
+                    <button id="p2-souls-total-inc" type="button" class="step-btn" aria-label="Increase P2 total souls">+</button>
+                  </div>
+                </div>
+                <div class="counter-row">
+                  <span class="counter-label">Base Pals (0–5)</span>
+                  <div class="counter-controls">
+                    <button id="p2-pals-dec" type="button" class="step-btn" aria-label="Decrease P2 Base Pals">−</button>
+                    <span id="p2-pals-val" class="counter-val">0</span>
+                    <button id="p2-pals-inc" type="button" class="step-btn" aria-label="Increase P2 Base Pals">+</button>
+                  </div>
+                </div>
+                <div class="counter-row">
+                  <span class="counter-label">Graveyard (0–60)</span>
+                  <div class="counter-controls">
+                    <button id="p2-grave-dec" type="button" class="step-btn" aria-label="Decrease P2 Graveyard">−</button>
+                    <span id="p2-grave-val" class="counter-val">0</span>
+                    <button id="p2-grave-inc" type="button" class="step-btn" aria-label="Increase P2 Graveyard">+</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hotkey-bar" aria-label="Keyboard shortcuts">
+            <span class="hotkey-item"><kbd class="kbd">Q</kbd><kbd class="kbd">A</kbd> P1 life</span>
+            <span class="hotkey-item"><kbd class="kbd">W</kbd><kbd class="kbd">S</kbd> P2 life</span>
+            <span class="hotkey-item"><kbd class="kbd">T</kbd> Next turn</span>
+            <span class="hotkey-item"><kbd class="kbd">D</kbd> Day / Night</span>
+            <span class="hotkey-item"><kbd class="kbd">C</kbd> Clear spotlight</span>
+            <span class="hotkey-item"><kbd class="kbd">/</kbd> Card search</span>
+          </div>
+        </section>
+
+        <!-- 3. Live OBS Browser Source URL Builder -->
+        <section class="panel obs-builder-panel" aria-labelledby="obs-builder-heading">
+          <div class="panel-head">
+            <h2 id="obs-builder-heading">OBS browser source URL builder</h2>
+            <span class="mono-tag">1920 × 1080 transparent</span>
+          </div>
+
+          <div class="obs-options-grid">
+            <div class="field-group">
+              <label for="obs-layout-select" class="field-label">Layout</label>
+              <select id="obs-layout-select" class="select-input">
+                <option value="corner">Corner</option>
+                <option value="lower-third">Lower-third</option>
+                <option value="sidebar">Sidebar</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="obs-position-select" class="field-label">Position</label>
+              <select id="obs-position-select" class="select-input">
+                <option value="right">Right</option>
+                <option value="left">Left</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="obs-bg-select" class="field-label">Background</label>
+              <select id="obs-bg-select" class="select-input">
+                <option value="transparent">Transparent</option>
+                <option value="chroma">Chroma green</option>
+                <option value="dark">Dark studio</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="obs-callout-select" class="field-label">Auto-hide</label>
+              <select id="obs-callout-select" class="select-input">
+                <option value="7">7 s</option>
+                <option value="5">5 s</option>
+                <option value="10">10 s</option>
+                <option value="15">15 s</option>
+                <option value="0">Stay pinned</option>
+              </select>
+            </div>
+            <label class="checkbox-field" for="obs-show-board-check">
+              <input id="obs-show-board-check" type="checkbox" checked />
+              <span>Show scoreboard</span>
+            </label>
+          </div>
+
+          <div class="url-rows">
+            <div class="url-row">
+              <label for="obs-local-url" class="url-row-label">Local OBS</label>
+              <input id="obs-local-url" type="text" class="text-input mono-input" readonly />
+              <button id="copy-local-obs-btn" type="button" class="mini-btn">Copy</button>
+              <a id="open-local-obs-link" href="/obs?bg=dark" target="_blank" rel="noopener noreferrer" class="mini-btn">Open preview</a>
+            </div>
+            <div class="url-row">
+              <label for="obs-hosted-url" class="url-row-label">Hosted relay</label>
+              <input id="obs-hosted-url" type="text" class="text-input mono-input" readonly />
+              <button id="copy-hosted-obs-btn" type="button" class="mini-btn">Copy</button>
+              <a id="open-hosted-obs-link" href="https://palworldcenter.com/play/boardcast/overlay" target="_blank" rel="noopener noreferrer" class="mini-btn">Open preview</a>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: 4-Corner Calibration & Session Recorder -->
+      <div class="deck-column">
+        <!-- 4. In-Browser 4-Corner Playmat Calibration & Zone Preview -->
+        <section class="panel calibration-panel" aria-labelledby="calibration-heading">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h2 id="calibration-heading">4-corner playmat calibration</h2>
+              <span id="cal-source-tag" class="mono-tag">Test playmat</span>
+            </div>
+            <div class="panel-head-actions">
+              <button id="cal-camera-btn" type="button" class="mini-btn">Camera</button>
+              <div class="file-btn-wrap">
+                <input id="cal-media-input" type="file" accept="video/*,image/*" class="visually-hidden" />
+                <label for="cal-media-input" class="mini-btn btn-file">Open media</label>
+              </div>
+              <div class="seg-group" role="group" aria-label="Playmat split orientation">
+                <button id="split-vertical-btn" type="button" class="mini-btn tab-btn is-active" aria-pressed="true">Vertical</button>
+                <button id="split-horizontal-btn" type="button" class="mini-btn tab-btn" aria-pressed="false">Horizontal</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="cal-stage" class="cal-stage" aria-label="Playmat corner calibration stage">
+            <video id="cal-video" class="visually-hidden" playsinline muted loop></video>
+            <img id="cal-image" class="visually-hidden" alt="" />
+            <canvas
+              id="cal-canvas"
+              class="cal-canvas"
+              width="800"
+              height="450"
+              tabindex="0"
+              aria-label="Drag TL, TR, BR, and BL corner handles onto the playmat corners. Use arrow keys to nudge the selected corner."
+            ></canvas>
+            <div id="cal-drop-overlay" class="cal-drop-overlay" hidden>Drop video or image to calibrate</div>
+          </div>
+
+          <div class="cal-lower-grid">
+            <div class="warp-preview-card">
+              <div class="warp-preview-head">
+                <span class="field-label">Perspective-warped preview</span>
+                <span id="cal-quad-status" class="mono-tag">Convex quad</span>
+              </div>
+              <canvas id="warp-canvas" class="warp-canvas" width="320" height="180" aria-label="Flattened top-down playmat preview"></canvas>
+              <div class="zone-legend">
+                <span class="legend-item"><span class="legend-swatch swatch-p1" aria-hidden="true"></span>P1 Base</span>
+                <span class="legend-item"><span class="legend-swatch swatch-p2" aria-hidden="true"></span>P2 Base</span>
+                <span class="legend-item"><span class="legend-swatch swatch-soul" aria-hidden="true"></span>Soul</span>
+                <span class="legend-item"><span class="legend-swatch swatch-grave" aria-hidden="true"></span>Grave</span>
+                <span class="legend-item"><span class="legend-swatch swatch-life" aria-hidden="true"></span>Life</span>
+              </div>
+            </div>
+
+            <div class="cal-meta-card">
+              <div class="corner-pills" role="group" aria-label="Select calibration corner for keyboard nudging">
+                <button type="button" class="corner-pill is-active" data-corner="0" aria-pressed="true">
+                  <span class="corner-name">TL</span>
+                  <span id="corner-coord-0" class="corner-coord">0.12, 0.08</span>
+                </button>
+                <button type="button" class="corner-pill" data-corner="1" aria-pressed="false">
+                  <span class="corner-name">TR</span>
+                  <span id="corner-coord-1" class="corner-coord">0.88, 0.08</span>
+                </button>
+                <button type="button" class="corner-pill" data-corner="2" aria-pressed="false">
+                  <span class="corner-name">BR</span>
+                  <span id="corner-coord-2" class="corner-coord">0.94, 0.92</span>
+                </button>
+                <button type="button" class="corner-pill" data-corner="3" aria-pressed="false">
+                  <span class="corner-name">BL</span>
+                  <span id="corner-coord-3" class="corner-coord">0.06, 0.92</span>
+                </button>
+              </div>
+
+              <div class="field-group">
+                <label for="perspective-flag-input" class="field-label">CLI perspective flag</label>
+                <div class="flag-copy-row">
+                  <input id="perspective-flag-input" type="text" class="text-input mono-input" readonly />
+                  <button id="copy-perspective-btn" type="button" class="mini-btn">Copy</button>
+                </div>
+              </div>
+
+              <div class="cal-actions-row">
+                <button id="save-cal-btn" type="button" class="btn btn-sm btn-primary">Save to tracker</button>
+                <button id="reset-cal-btn" type="button" class="mini-btn">Reset corners</button>
+                <button id="test-mat-btn" type="button" class="mini-btn">Test diagram</button>
+              </div>
+              <p id="cal-saved-note" class="cal-note">Drag handles or select a corner and press Arrow keys to nudge.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. One-Click Record & Export Live Match -> Boardcast JSON -->
+        <section class="panel recorder-panel" aria-labelledby="recorder-heading">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h2 id="recorder-heading">Match recorder &amp; Boardcast export</h2>
+              <span id="rec-clock" class="mono-tag">00:00</span>
+              <span id="rec-count" class="mono-tag">0 entries</span>
+            </div>
+            <div class="panel-head-actions">
+              <button id="record-toggle-btn" type="button" class="mini-btn" aria-pressed="false">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="record-toggle-label">Record</span>
+              </button>
+              <button id="clear-log-btn" type="button" class="mini-btn" disabled>Clear log</button>
+              <button id="export-boardcast-btn" type="button" class="btn btn-sm btn-primary">Export Boardcast JSON</button>
+            </div>
+          </div>
+
+          <ul id="session-log-list" class="session-log-list" role="list" aria-label="Recorded match timeline">
+            <li class="empty-note">Click Record to capture turn changes, life swings, card spotlights, and live tracker pushes with timestamps.</li>
+          </ul>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="sr-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

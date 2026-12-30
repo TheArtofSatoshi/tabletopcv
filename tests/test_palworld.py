@@ -2076,5 +2076,161 @@ def test_obs_overlay_routes_sse_and_zero_innerhtml():
             proc.kill()
 
 
+def test_caster_deck_routes_catalog_sse_and_zero_innerhtml(tmp_path: Path):
+    import re
+    import shutil
+    import subprocess
+    import threading
+    import time
+    import urllib.request
+
+    root = Path(__file__).resolve().parents[1]
+    tracker_dir = root / "examples" / "palworld-tracker"
+
+    # Security hygiene: zero `.innerHTML` across all palworld-tracker source files.
+    checked_files = [
+        p for p in sorted(tracker_dir.iterdir()) if p.suffix in {".html", ".js", ".ts", ".mjs"}
+    ]
+    assert any(p.name == "caster.html" for p in checked_files)
+    assert any(p.name == "caster.js" for p in checked_files)
+    for path in checked_files:
+        assert ".innerHTML" not in path.read_text(encoding="utf-8"), path.name
+
+    # Navigation links to /caster exist on both / (overlay.html) and /boardcast (boardcast.html).
+    assert 'href="/caster"' in (tracker_dir / "overlay.html").read_text(encoding="utf-8")
+    assert 'href="/caster"' in (tracker_dir / "boardcast.html").read_text(encoding="utf-8")
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available on PATH")
+
+    # Prepare a minimal --release directory containing catalog.json so /release/catalog.json is verified too.
+    release_dir = tmp_path / "release"
+    release_dir.mkdir()
+    sample_catalog = {
+        "game": "palworld",
+        "cards": [
+            {
+                "id": "EBP01-025",
+                "name": "Jormuntide Ignis",
+                "kind": "pal",
+                "extra": {"color": "Red", "cost": 7, "power": 1500, "strike": 3},
+            }
+        ],
+    }
+    (release_dir / "catalog.json").write_text(json.dumps(sample_catalog), encoding="utf-8")
+
+    proc = subprocess.Popen(
+        [node, str(tracker_dir / "serve.mjs"), "--release", str(release_dir), "--port", "0"],
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        base_url: str | None = None
+        saw_caster_banner = False
+        for _ in range(25):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            m = re.search(r"OBS Caster Deck:\s+(http://127\.0\.0\.1:(\d+))/caster", line)
+            if m:
+                base_url = m.group(1)
+                saw_caster_banner = True
+                break
+        assert saw_caster_banner and base_url is not None, (
+            f"serve.mjs did not print OBS Caster Deck banner (rc={proc.poll()})"
+        )
+
+        # Verify /caster, /caster/, /caster.js, /caster.css, and /release/catalog.json serve cleanly.
+        for route, expected_ct, needle in (
+            ("/caster", "text/html", "/caster.js"),
+            ("/caster/", "text/html", "card-search-input"),
+            ("/caster.css", "text/css", ".cal-canvas"),
+            ("/caster.js", "application/javascript", "tabletopcv:playmat-calibration"),
+            ("/release/catalog.json", "application/json", "EBP01-025"),
+        ):
+            with urllib.request.urlopen(f"{base_url}{route}", timeout=5) as resp:
+                assert resp.status == 200
+                assert expected_ct in resp.headers.get("Content-Type", "")
+                body = resp.read().decode("utf-8")
+                assert needle in body
+
+        # Verify Caster POST /api/obs-state broadcasts cleanly over SSE /api/obs-state?stream=1.
+        sse_events: list[dict] = []
+
+        def _listen_sse() -> None:
+            with urllib.request.urlopen(f"{base_url}/api/obs-state?stream=1", timeout=5) as resp:
+                assert "text/event-stream" in resp.headers.get("Content-Type", "")
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8").strip()
+                    if line.startswith("data:"):
+                        sse_events.append(json.loads(line[5:].strip()))
+                        if len(sse_events) >= 2:
+                            break
+
+        reader = threading.Thread(target=_listen_sse, daemon=True)
+        reader.start()
+        time.sleep(0.15)
+
+        spotlight_payload = {
+            "source": "caster",
+            "turnNumber": 4,
+            "activePlayer": "p1",
+            "timeOfDay": "night",
+            "headline": "Turn 4 Lethal Push",
+            "clearSpotlight": False,
+            "spotlight": {
+                "id": "EBP01-025",
+                "name": "Jormuntide Ignis",
+                "kind": "pal",
+                "color": "Red",
+                "cost": 7,
+                "power": 1500,
+                "strike": 3,
+            },
+            "board": {
+                "p1": {"label": "Alice", "life": 8, "soulsStanding": 4, "soulsTotal": 5, "pals": 3, "grave": 4},
+                "p2": {"label": "Bob", "life": 2, "soulsStanding": 2, "soulsTotal": 4, "pals": 1, "grave": 7},
+            },
+        }
+        req1 = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=json.dumps(spotlight_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["seq"] == 1
+
+        clear_payload = {**spotlight_payload, "spotlight": None, "clearSpotlight": True}
+        req2 = urllib.request.Request(
+            f"{base_url}/api/obs-state",
+            data=json.dumps(clear_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["seq"] == 2
+
+        reader.join(timeout=3.0)
+        assert len(sse_events) == 2
+        assert sse_events[0]["state"]["spotlight"]["id"] == "EBP01-025"
+        assert sse_events[0]["state"]["headline"] == "Turn 4 Lethal Push"
+        assert sse_events[1]["state"]["clearSpotlight"] is True
+        assert sse_events[1]["state"]["spotlight"] is None
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+
 
 

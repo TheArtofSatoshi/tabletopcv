@@ -87,6 +87,28 @@ export const DEFAULT_PALWORLD_LAYOUT: PalworldZoneLayout = Object.freeze({
   excludeRects: Object.freeze([]),
 });
 
+/** Side-by-side two-player overhead layout (left player = P1, right player = P2). */
+export const HORIZONTAL_PALWORLD_LAYOUT: PalworldZoneLayout = Object.freeze({
+  split: "horizontal",
+  p1: Object.freeze({
+    base: Object.freeze({ x0: 0.18, y0: 0.02, x1: 0.50, y1: 0.98 }),
+    soulArea: Object.freeze({ x0: 0.02, y0: 0.24, x1: 0.18, y1: 0.68 }),
+    graveyard: Object.freeze({ x0: 0.02, y0: 0.68, x1: 0.28, y1: 0.98 }),
+    deck: Object.freeze({ x0: 0.02, y0: 0.02, x1: 0.18, y1: 0.24 }),
+  }),
+  p2: Object.freeze({
+    base: Object.freeze({ x0: 0.50, y0: 0.02, x1: 0.82, y1: 0.98 }),
+    soulArea: Object.freeze({ x0: 0.82, y0: 0.24, x1: 0.98, y1: 0.76 }),
+    graveyard: Object.freeze({ x0: 0.65, y0: 0.02, x1: 0.98, y1: 0.24 }),
+    deck: Object.freeze({ x0: 0.82, y0: 0.76, x1: 0.98, y1: 0.98 }),
+  }),
+  excludeRects: Object.freeze([]),
+});
+
+export function layoutForSplit(split: "vertical" | "horizontal"): PalworldZoneLayout {
+  return split === "horizontal" ? HORIZONTAL_PALWORLD_LAYOUT : DEFAULT_PALWORLD_LAYOUT;
+}
+
 export function pointInBox(nx: number, ny: number, box: NormalizedBox): boolean {
   return nx >= box.x0 && nx <= box.x1 && ny >= box.y0 && ny <= box.y1;
 }

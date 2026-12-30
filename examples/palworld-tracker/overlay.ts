@@ -11,6 +11,7 @@ import {
   type PalworldMatchSnapshot,
 } from "./match-tracker.js";
 import {
+  layoutForSplit,
   parsePalworldDecklist,
   type PalworldCatalogCardMeta,
   type PalworldPlayerSide,
@@ -84,6 +85,57 @@ let activeInferredSide: PalworldPlayerSide = "p1";
 let copyFeedbackTimer: number | null = null;
 let obsUrlCopyTimer: number | null = null;
 let lastObsPostMs = 0;
+
+const CALIBRATION_STORAGE_KEY = "tabletopcv:playmat-calibration";
+
+interface SavedPlaymatCalibration {
+  readonly split: "vertical" | "horizontal";
+  readonly corners: readonly [
+    readonly [number, number],
+    readonly [number, number],
+    readonly [number, number],
+    readonly [number, number],
+  ];
+}
+
+function readSavedPlaymatCalibration(): SavedPlaymatCalibration | null {
+  try {
+    const raw = window.localStorage.getItem(CALIBRATION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const split = parsed.split === "horizontal" ? "horizontal" : "vertical";
+    const corners = parsed.corners;
+    if (
+      !Array.isArray(corners) ||
+      corners.length !== 4 ||
+      !corners.every(
+        (pt) =>
+          Array.isArray(pt) &&
+          pt.length === 2 &&
+          typeof pt[0] === "number" &&
+          typeof pt[1] === "number" &&
+          Number.isFinite(pt[0]) &&
+          Number.isFinite(pt[1]),
+      )
+    ) {
+      return null;
+    }
+    return {
+      split,
+      corners: [
+        [corners[0][0], corners[0][1]],
+        [corners[1][0], corners[1][1]],
+        [corners[2][0], corners[2][1]],
+        [corners[3][0], corners[3][1]],
+      ],
+    };
+  } catch {
+    return null;
+  }
+}
+
+const savedCalibration = readSavedPlaymatCalibration();
 
 const OBS_CHANNEL_NAME = "tabletopcv-obs-overlay";
 const obsChannel: BroadcastChannel | null =
@@ -425,6 +477,23 @@ function drawOverlay(snap: PalworldMatchSnapshot, sourceWidth: number, sourceHei
   const oy = mediaRect.height > 0 ? mediaRect.top - canvasRect.top : 0;
   const sx = drawW / Math.max(1, sourceWidth);
   const sy = drawH / Math.max(1, sourceHeight);
+
+  if (savedCalibration) {
+    const c = savedCalibration.corners;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(ox + c[0][0] * drawW, oy + c[0][1] * drawH);
+    ctx.lineTo(ox + c[1][0] * drawW, oy + c[1][1] * drawH);
+    ctx.lineTo(ox + c[2][0] * drawW, oy + c[2][1] * drawH);
+    ctx.lineTo(ox + c[3][0] * drawW, oy + c[3][1] * drawH);
+    ctx.closePath();
+    ctx.strokeStyle = "rgba(245, 242, 235, 0.35)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   const allTracks = [
     ...snap.p1.pals,
     ...snap.p1.structures,
@@ -558,10 +627,12 @@ async function init(): Promise<void> {
       wasmPaths: "/ort/",
       p1Label: p1NameInput.value,
       p2Label: p2NameInput.value,
+      ...(savedCalibration ? { layout: layoutForSplit(savedCalibration.split) } : {}),
     });
+    const calSuffix = savedCalibration ? ` · ${savedCalibration.split} mat` : "";
     setStatus(
       "ready",
-      `Ready · ${liveHandle.loaded.release.game} (${liveHandle.loaded.release.catalog.cardCount} cards)`,
+      `Ready · ${liveHandle.loaded.release.game} (${liveHandle.loaded.release.catalog.cardCount} cards${calSuffix})`,
     );
     if (initialFile) {
       stagePlaceholder.hidden = true;

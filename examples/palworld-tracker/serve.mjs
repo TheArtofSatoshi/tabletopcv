@@ -311,6 +311,18 @@ const server = http.createServer((req, res) => {
     handleObsStateEndpoint(req, res, url);
     return;
   }
+  if (p === "/caster" || p === "/caster/" || p === "/caster.html") {
+    sendFile(req, res, join(trackerDir, "caster.html"), { coopCoep: false });
+    return;
+  }
+  if (p === "/caster.css") {
+    sendFile(req, res, join(trackerDir, "caster.css"), { coopCoep: false });
+    return;
+  }
+  if (p === "/caster.js") {
+    sendFile(req, res, join(trackerDir, "caster.js"), { coopCoep: false });
+    return;
+  }
   if (p === "/obs" || p === "/obs/" || p === "/obs.html" || p === "/overlay" || p === "/overlay/") {
     sendFile(req, res, join(trackerDir, "obs.html"), { coopCoep: false });
     return;
@@ -388,6 +400,25 @@ const server = http.createServer((req, res) => {
     }
     return;
   }
+  if (p === "/release/catalog.json" && releaseDir) {
+    let target = safeJoin(releaseDir, "catalog.json");
+    if (!target || !existsSync(target)) {
+      const relPath = safeJoin(releaseDir, "release.json");
+      if (relPath && existsSync(relPath)) {
+        try {
+          const relDoc = JSON.parse(readFileSync(relPath, "utf-8"));
+          const catRel = relDoc?.catalog?.path;
+          if (typeof catRel === "string" && catRel.trim()) {
+            target = safeJoin(releaseDir, catRel.trim());
+          }
+        } catch {
+          // Fall through to 404 via sendFile.
+        }
+      }
+    }
+    sendFile(req, res, target, { coopCoep: false });
+    return;
+  }
   if (p.startsWith("/release/") && releaseDir) {
     sendFile(req, res, safeJoin(releaseDir, p.slice("/release/".length)), { coopCoep: true });
     return;
@@ -423,4 +454,5 @@ server.listen(port, "127.0.0.1", () => {
     `Palworld Boardcast:   ${base}boardcast${videoSuffix}${boardcastFile ? ` (${basename(boardcastFile)})` : ""}`,
   );
   console.log(`OBS Browser Source:   ${base}obs`);
+  console.log(`OBS Caster Deck:      ${base}caster`);
 });
